@@ -145,6 +145,7 @@
               <button id="btn-rotate-key" class="btn ghost" type="button">轮换密钥</button>
             </div>
           </div>
+          <div id="step2-dirty-hint" class="hint amber" hidden>第 1 步有未保存修改；请先点击第 3 步「仅保存」或「保存并连接」，再复制最新授权行与加固脚本。</div>
           <pre id="auth-line-pre" class="mono st-pre-compact"></pre>
         </div>
 
@@ -337,6 +338,11 @@
             <input id="wc-port" class="mono" type="number" min="1024" max="65535" value="19443">
           </label>
         </div>
+
+        <label class="row" for="wc-external-auth">
+          <input id="wc-external-auth" type="checkbox">
+          <span>我已在 Cloudflare Access / Authelia 等外部网关配好登录认证（关闭内建 2FA 门禁时放行泛域名插件与受保护服务）</span>
+        </label>
 
         <div id="wc-error-hint" class="hint red" hidden></div>
 

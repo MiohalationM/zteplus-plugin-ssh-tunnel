@@ -186,6 +186,7 @@ func Main() {
 			summary.trigger()
 		}
 	})
+	tunnel.SetHostAPI(hostAPI)
 	summary = newSummaryReporter(hostAPI, func() summaryPayload {
 		return buildRuntimeSummary(tunnel.Snapshot(hostAPI.Enabled()))
 	})

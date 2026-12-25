@@ -388,20 +388,22 @@ func TestConnectionDiagnosticsAllCodes(t *testing.T) {
 		t.Fatalf("expected ok diagnostic with 1 tested port, got %+v", got)
 	}
 
-	// 7) Live tunnel holding testPort must be skipped instead of falsely reporting permitlisten_denied.
+	// 7) Live tunnel holding testPort on the SAME (host, port, user) must be skipped instead of falsely reporting permitlisten_denied.
 	srv.mu.Lock()
 	srv.denyPorts[testPort] = true // Even if server would refuse duplicate bind, live listener is already proven!
 	srv.mu.Unlock()
 	mgr.mu.Lock()
 	mgr.connected = true
+	mgr.activeServer = store.Config().Server
 	mgr.active["panel"] = &activeRouteHandle{route: Route{RemoteBind: "127.0.0.1", RemotePort: testPort}}
 	mgr.mu.Unlock()
 	resLive := mgr.TestConnection(ctx, store.Config().Server)
-	if !resLive.OK || resLive.Code != "ok" {
-		t.Fatalf("expected ok when port is already actively listening, got %+v", resLive)
+	if !resLive.OK || resLive.Code != "ok" || len(resLive.SkippedPorts) != 1 || len(resLive.TestedPorts) != 0 {
+		t.Fatalf("expected ok with 1 skipped port on same live session, got %+v", resLive)
 	}
 	mgr.mu.Lock()
 	mgr.connected = false
+	mgr.activeServer = ServerConfig{}
 	delete(mgr.active, "panel")
 	mgr.mu.Unlock()
 }
@@ -610,7 +612,7 @@ func TestWildcardIngressValidationDemuxAndSecurity(t *testing.T) {
 
 	var totalReqs atomic.Int64
 	countersMap := map[string]*routeCounters{}
-	h := buildWildcardHTTPHandler(cfg.Wildcard, store, gate, func(id string) *routeCounters {
+	h := buildWildcardHTTPHandler(cfg.Wildcard, store, gate, nil, func(id string) *routeCounters {
 		c := &routeCounters{}
 		countersMap[id] = c
 		return c

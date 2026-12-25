@@ -983,8 +983,19 @@ func TestHostAPIAdminUnixSocketAndGuides(t *testing.T) {
 			}
 			if !strings.Contains(g.CloudflaredYAML, "service: http://127.0.0.1:19099") ||
 				!strings.Contains(g.NginxConf, "proxy_set_header Host $host;") ||
-				!strings.Contains(g.SSHJumpConfig, "ProxyJump my-vps") {
-				t.Fatalf("guide templates missing required content: %+v", g)
+				strings.Contains(g.SSHJumpConfig, "19022") {
+				t.Fatalf("guide templates unexpected content: %+v", g)
+			}
+			// Enabling router-ssh should add ProxyJump config (M4 omits disabled routes).
+			cfgWithSSH := store.Config()
+			for i := range cfgWithSSH.Routes {
+				if cfgWithSSH.Routes[i].ID == "router-ssh" {
+					cfgWithSSH.Routes[i].Enabled = true
+				}
+			}
+			gSSH := buildGuideBundle(cfgWithSSH, store.KeyPair().PublicKey, time.Now())
+			if !strings.Contains(gSSH.SSHJumpConfig, "ProxyJump my-vps") {
+				t.Fatalf("expected ProxyJump my-vps when router-ssh enabled: %s", gSSH.SSHJumpConfig)
 			}
 		}
 		resp.Body.Close()

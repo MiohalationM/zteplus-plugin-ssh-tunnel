@@ -77,7 +77,7 @@ func (s *Store) loadConfig() error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return s.saveConfigLocked()
+			return s.saveConfigCandidateLocked(s.cfg)
 		}
 		return fmt.Errorf("read config.json: %w", err)
 	}
@@ -102,8 +102,12 @@ func (s *Store) loadSecrets() error {
 			if kerr != nil {
 				return kerr
 			}
-			s.secrets = GateSecrets{CookieKeyHex: key}
-			return s.saveSecretsLocked()
+			sec := GateSecrets{CookieKeyHex: key}
+			if err := s.saveSecretsCandidateLocked(sec); err != nil {
+				return err
+			}
+			s.secrets = sec
+			return nil
 		}
 		return fmt.Errorf("read secrets.json: %w", err)
 	}
@@ -117,48 +121,54 @@ func (s *Store) loadSecrets() error {
 			return kerr
 		}
 		sec.CookieKeyHex = key
-		s.secrets = sec
-		return s.saveSecretsLocked()
+		if err := s.saveSecretsCandidateLocked(sec); err != nil {
+			return err
+		}
 	}
 	s.secrets = sec
 	return nil
 }
 
-func (s *Store) checkFlashFloorLocked() error {
+func (s *Store) checkFlashFloorLocked(writeBytes int64) error {
 	if s.freeSpace == nil {
-		return nil
+		return errors.New("无法检测存储剩余空间（已拒绝写入以保护闪存底线）")
 	}
 	avail, err := s.freeSpace(s.dataDir)
 	if err != nil {
-		return nil
+		return fmt.Errorf("无法检测存储剩余空间（已拒绝写入以保护闪存底线）: %w", err)
 	}
-	if avail < minFreeFlash {
-		return fmt.Errorf("存储剩余空间不足（当前 %d B，需保留至少 2.5 MiB）", avail)
+	var extra uint64 = 4096
+	if writeBytes > 0 {
+		extra += uint64(writeBytes)
+	}
+	need := uint64(minFreeFlash) + extra
+	if avail < need {
+		return fmt.Errorf("存储剩余空间不足（当前 %d B，需至少 %d B，含 2.5 MiB 安全底线与本次写入预留）", avail, need)
 	}
 	return nil
 }
 
-func (s *Store) saveConfigLocked() error {
-	if err := s.checkFlashFloorLocked(); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(s.cfg, "", "  ")
+func (s *Store) saveConfigCandidateLocked(next Config) error {
+	raw, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
+	if err := s.checkFlashFloorLocked(int64(len(raw))); err != nil {
+		return err
+	}
 	return atomicWriteFile(filepath.Join(s.dataDir, "config.json"), raw, 0o600)
 }
 
-func (s *Store) saveSecretsLocked() error {
-	if err := s.checkFlashFloorLocked(); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(s.secrets, "", "  ")
+func (s *Store) saveSecretsCandidateLocked(next GateSecrets) error {
+	raw, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
+	if err := s.checkFlashFloorLocked(int64(len(raw))); err != nil {
+		return err
+	}
 	return atomicWriteFile(filepath.Join(s.dataDir, "secrets.json"), raw, 0o600)
 }
 
@@ -199,7 +209,7 @@ func (s *Store) SetLANIP(ip string) {
 func (s *Store) RotateKeyPair() (*keyPair, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.checkFlashFloorLocked(); err != nil {
+	if err := s.checkFlashFloorLocked(1024); err != nil {
 		return nil, err
 	}
 	kp, err := generateAndSaveKeyPair(s.dataDir)
@@ -230,10 +240,10 @@ func (s *Store) UpdateServer(enabled *bool, srv ServerConfig) (Config, error) {
 			return Config{}, errors.New("启用前必须先点击「探测指纹」锁定服务器 SSH 指纹，防止中间人攻击")
 		}
 	}
-	s.cfg = next
-	if err := s.saveConfigLocked(); err != nil {
+	if err := s.saveConfigCandidateLocked(next); err != nil {
 		return Config{}, err
 	}
+	s.cfg = next
 	return s.cfg.Clone(), nil
 }
 
@@ -274,10 +284,10 @@ func (s *Store) UpsertRoute(r Route, isNew bool) (Config, Route, error) {
 	if err := validateConfig(next); err != nil {
 		return Config{}, Route{}, err
 	}
-	s.cfg = next
-	if err := s.saveConfigLocked(); err != nil {
+	if err := s.saveConfigCandidateLocked(next); err != nil {
 		return Config{}, Route{}, err
 	}
+	s.cfg = next
 	return s.cfg.Clone(), r, nil
 }
 
@@ -296,10 +306,10 @@ func (s *Store) DeleteRoute(id string) (Config, error) {
 		return Config{}, fmt.Errorf("未找到规则 %q", id)
 	}
 	next.Routes = append(next.Routes[:idx], next.Routes[idx+1:]...)
-	s.cfg = next
-	if err := s.saveConfigLocked(); err != nil {
+	if err := s.saveConfigCandidateLocked(next); err != nil {
 		return Config{}, err
 	}
+	s.cfg = next
 	return s.cfg.Clone(), nil
 }
 
@@ -329,10 +339,10 @@ func (s *Store) ToggleRoute(id string, enabled bool, ttlMinutes int, now time.Ti
 	if err := validateConfig(next); err != nil {
 		return Config{}, Route{}, err
 	}
-	s.cfg = next
-	if err := s.saveConfigLocked(); err != nil {
+	if err := s.saveConfigCandidateLocked(next); err != nil {
 		return Config{}, Route{}, err
 	}
+	s.cfg = next
 	return s.cfg.Clone(), next.Routes[idx], nil
 }
 
@@ -359,10 +369,10 @@ func (s *Store) ExpireRoutes(now time.Time) (Config, []Route, error) {
 	if !changed {
 		return s.cfg.Clone(), nil, nil
 	}
-	s.cfg = next
-	if err := s.saveConfigLocked(); err != nil {
+	if err := s.saveConfigCandidateLocked(next); err != nil {
 		return Config{}, nil, err
 	}
+	s.cfg = next
 	return s.cfg.Clone(), expired, nil
 }
 
@@ -400,14 +410,17 @@ func (s *Store) UpdateGate(settings GateSettings, newPassword string) (Config, G
 	}
 
 	nextCfg.Gate = settings
+	if err := validateConfig(nextCfg); err != nil {
+		return Config{}, GateSecrets{}, err
+	}
+	if err := s.saveSecretsCandidateLocked(nextSec); err != nil {
+		return Config{}, GateSecrets{}, err
+	}
+	if err := s.saveConfigCandidateLocked(nextCfg); err != nil {
+		return Config{}, GateSecrets{}, err
+	}
 	s.cfg = nextCfg
 	s.secrets = nextSec
-	if err := s.saveSecretsLocked(); err != nil {
-		return Config{}, GateSecrets{}, err
-	}
-	if err := s.saveConfigLocked(); err != nil {
-		return Config{}, GateSecrets{}, err
-	}
 	return s.cfg.Clone(), s.secrets, nil
 }
 
@@ -422,11 +435,13 @@ func (s *Store) ResetTOTPSecret() (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	s.secrets.TOTPSecret = sec
-	s.secrets.CookieKeyHex = cookieKey
-	if err := s.saveSecretsLocked(); err != nil {
+	nextSec := s.secrets
+	nextSec.TOTPSecret = sec
+	nextSec.CookieKeyHex = cookieKey
+	if err := s.saveSecretsCandidateLocked(nextSec); err != nil {
 		return "", "", err
 	}
+	s.secrets = nextSec
 	uri := buildTOTPURI(s.cfg.Gate.TOTPIssuer, "admin", sec)
 	return sec, uri, nil
 }
@@ -438,8 +453,13 @@ func (s *Store) RevokeGateSessions() error {
 	if err != nil {
 		return err
 	}
-	s.secrets.CookieKeyHex = cookieKey
-	return s.saveSecretsLocked()
+	nextSec := s.secrets
+	nextSec.CookieKeyHex = cookieKey
+	if err := s.saveSecretsCandidateLocked(nextSec); err != nil {
+		return err
+	}
+	s.secrets = nextSec
+	return nil
 }
 
 func (s *Store) UpdateWildcard(wc WildcardConfig) (Config, error) {
@@ -451,10 +471,11 @@ func (s *Store) UpdateWildcard(wc WildcardConfig) (Config, error) {
 	if err := validateConfig(next); err != nil {
 		return Config{}, err
 	}
-	s.cfg = next
-	if err := s.saveConfigLocked(); err != nil {
+	// Persist candidate config atomically before mutating in-memory state.
+	if err := s.saveConfigCandidateLocked(next); err != nil {
 		return Config{}, err
 	}
+	s.cfg = next
 	return s.cfg.Clone(), nil
 }
 
@@ -513,6 +534,9 @@ func normalizeWildcard(wc *WildcardConfig) {
 			svc.TargetScheme = "http"
 		}
 		svc.TargetHost = strings.TrimSpace(svc.TargetHost)
+		if svc.PluginID != "" && svc.TargetHost == "" {
+			svc.TargetHost = "127.0.0.1"
+		}
 		if svc.ID == "" {
 			seed := svc.Subdomain
 			if seed == "" {
@@ -614,13 +638,13 @@ func validateConfig(cfg Config) error {
 		}
 		seenRemote[key] = r.Name
 	}
-	if err := validateWildcard(cfg.Wildcard, seenRemote); err != nil {
+	if err := validateWildcard(cfg.Wildcard, seenRemote, cfg.Gate.Enabled); err != nil {
 		return err
 	}
 	return nil
 }
 
-func validateWildcard(wc WildcardConfig, routeRemote map[string]string) error {
+func validateWildcard(wc WildcardConfig, routeRemote map[string]string, gateEnabled bool) error {
 	if wc.RemoteBind != "127.0.0.1" && wc.RemoteBind != "::1" {
 		return errors.New("泛域名单端口监听仅支持 127.0.0.1 或 ::1（需置于反代或 Cloudflare Tunnel 之后）")
 	}
@@ -677,8 +701,17 @@ func validateWildcard(wc WildcardConfig, routeRemote map[string]string) error {
 				return fmt.Errorf("泛域名服务 %q 目标地址无效: %w", svc.Name, err)
 			}
 		}
-		if svc.TargetPort < 1 || svc.TargetPort > 65535 {
+		if svc.PluginID != "" {
+			if svc.TargetPort < 0 || svc.TargetPort > 65535 {
+				return fmt.Errorf("泛域名服务 %q 目标端口必须在 0–65535 之间", svc.Name)
+			}
+		} else if svc.TargetPort < 1 || svc.TargetPort > 65535 {
 			return fmt.Errorf("泛域名服务 %q 目标端口必须在 1–65535 之间", svc.Name)
+		}
+		// B1 fail-closed: enabled wildcard services for discovered plugins or requiring Gate
+		// cannot be saved exposed when neither built-in Gate nor explicit external auth is active.
+		if wc.Enabled && svc.Enabled && (svc.RequireGate || svc.PluginID != "") && !gateEnabled && !wc.ExternalAuthConfirmed {
+			return fmt.Errorf("泛域名服务 %q 需开启内建 2FA 门禁，或在泛域名入口勾选确认已配置外部认证网关（如 Cloudflare Access）", svc.Name)
 		}
 	}
 	return nil

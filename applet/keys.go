@@ -156,6 +156,10 @@ func buildAuthorizedKeysLineWithWildcard(pubKey string, routes []Route, wc Wildc
 	}
 	sort.Strings(listens)
 
+	if len(listens) == 0 {
+		// Fail closed: never grant unrestricted port-forwarding when zero listeners are configured.
+		return "restrict " + pubKey
+	}
 	opts := []string{"restrict", "port-forwarding"}
 	for _, spec := range listens {
 		opts = append(opts, fmt.Sprintf(`permitlisten="%s"`, spec))

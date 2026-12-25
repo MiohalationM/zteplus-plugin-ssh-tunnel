@@ -26,11 +26,12 @@ type Config struct {
 
 // WildcardConfig configures single-port Host-based wildcard ingress multiplexing.
 type WildcardConfig struct {
-	Enabled    bool             `json:"enabled"`
-	BaseDomain string           `json:"base_domain,omitempty"`
-	RemoteBind string           `json:"remote_bind,omitempty"`
-	RemotePort int              `json:"remote_port,omitempty"`
-	Services   []IngressService `json:"services"`
+	Enabled               bool             `json:"enabled"`
+	BaseDomain            string           `json:"base_domain,omitempty"`
+	RemoteBind            string           `json:"remote_bind,omitempty"`
+	RemotePort            int              `json:"remote_port,omitempty"`
+	ExternalAuthConfirmed bool             `json:"external_auth_confirmed,omitempty"`
+	Services              []IngressService `json:"services"`
 }
 
 // IngressService maps a single exact subdomain (<Subdomain>.<BaseDomain>) to a LAN/local service.
@@ -155,15 +156,16 @@ type IngressServiceStatus struct {
 
 // WildcardStatus exposes single-port wildcard ingress runtime state.
 type WildcardStatus struct {
-	Enabled       bool                   `json:"enabled"`
-	BaseDomain    string                 `json:"base_domain,omitempty"`
-	RemoteBind    string                 `json:"remote_bind"`
-	RemotePort    int                    `json:"remote_port"`
-	Listening     bool                   `json:"listening"`
-	ActiveCount   int                    `json:"active_count"`
-	TotalRequests int64                  `json:"total_requests"`
-	LastError     string                 `json:"last_error,omitempty"`
-	Services      []IngressServiceStatus `json:"services"`
+	Enabled               bool                   `json:"enabled"`
+	BaseDomain            string                 `json:"base_domain,omitempty"`
+	RemoteBind            string                 `json:"remote_bind"`
+	RemotePort            int                    `json:"remote_port"`
+	ExternalAuthConfirmed bool                   `json:"external_auth_confirmed,omitempty"`
+	Listening             bool                   `json:"listening"`
+	ActiveCount           int                    `json:"active_count"`
+	TotalRequests         int64                  `json:"total_requests"`
+	LastError             string                 `json:"last_error,omitempty"`
+	Services              []IngressServiceStatus `json:"services"`
 }
 
 // StatusResponse is returned by GET /api/status.
@@ -244,6 +246,7 @@ type ConnectionTestResult struct {
 	HostKeyType   string   `json:"host_key_type,omitempty"`
 	HostKeySHA256 string   `json:"host_key_sha256,omitempty"`
 	TestedPorts   []string `json:"tested_ports,omitempty"`
+	SkippedPorts  []string `json:"skipped_ports,omitempty"`
 	RejectedPorts []string `json:"rejected_ports,omitempty"`
 }
 

@@ -14,6 +14,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -292,7 +293,20 @@ func (w *countingResponseWriter) Unwrap() http.ResponseWriter {
 
 type countingListener struct {
 	net.Listener
-	active *atomic.Int64
+	active    *atomic.Int64
+	mu        sync.Mutex
+	conns     map[net.Conn]struct{}
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newCountingListener(ln net.Listener, active *atomic.Int64) *countingListener {
+	return &countingListener{
+		Listener: ln,
+		active:   active,
+		conns:    make(map[net.Conn]struct{}),
+	}
 }
 
 func (l *countingListener) Accept() (net.Conn, error) {
@@ -300,12 +314,54 @@ func (l *countingListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = c.Close()
+		return nil, net.ErrClosed
+	}
+	tc := &trackedConn{Conn: c, parent: l, active: l.active}
+	if l.conns == nil {
+		l.conns = make(map[net.Conn]struct{})
+	}
+	l.conns[tc] = struct{}{}
+	l.mu.Unlock()
 	l.active.Add(1)
-	return &trackedConn{Conn: c, active: l.active}, nil
+	return tc, nil
+}
+
+func (l *countingListener) Close() error {
+	l.mu.Lock()
+	l.closed = true
+	l.mu.Unlock()
+	l.closeOnce.Do(func() {
+		l.closeErr = l.Listener.Close()
+	})
+	return l.closeErr
+}
+
+// CloseAll immediately closes every active and hijacked connection (e.g. WebSocket/SSE)
+// accepted through this listener so removed routes/services drop cleanly.
+func (l *countingListener) CloseAll() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.closed = true
+	snapshot := make([]net.Conn, 0, len(l.conns))
+	for c := range l.conns {
+		snapshot = append(snapshot, c)
+	}
+	clear(l.conns)
+	l.mu.Unlock()
+	for _, c := range snapshot {
+		_ = c.Close()
+	}
 }
 
 type trackedConn struct {
 	net.Conn
+	parent *countingListener
 	active *atomic.Int64
 	closed atomic.Bool
 }
@@ -313,6 +369,11 @@ type trackedConn struct {
 func (c *trackedConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
 		c.active.Add(-1)
+		if c.parent != nil {
+			c.parent.mu.Lock()
+			delete(c.parent.conns, c)
+			c.parent.mu.Unlock()
+		}
 	}
 	return c.Conn.Close()
 }
@@ -330,7 +391,9 @@ func serveTCPForward(ctx context.Context, ln net.Listener, route Route, store *S
 		counters.activeConns.Add(1)
 		counters.totalRequests.Add(1)
 		go func(rc net.Conn) {
+			stopClose := context.AfterFunc(ctx, func() { _ = rc.Close() })
 			defer func() {
+				stopClose()
 				_ = rc.Close()
 				counters.activeConns.Add(-1)
 			}()

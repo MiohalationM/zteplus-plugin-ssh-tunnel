@@ -19,10 +19,11 @@ import (
 )
 
 type activeRouteHandle struct {
-	route  Route
-	cancel context.CancelFunc
-	ln     net.Listener
-	srv    *http.Server
+	route     Route
+	cancel    context.CancelFunc
+	ln        net.Listener
+	trackedLn *countingListener
+	srv       *http.Server
 }
 
 type activeWildcardHandle struct {
@@ -30,6 +31,7 @@ type activeWildcardHandle struct {
 	remoteAddr string
 	cancel     context.CancelFunc
 	ln         net.Listener
+	trackedLn  *countingListener
 	srv        *http.Server
 }
 
@@ -42,11 +44,12 @@ type routeRuntimeState struct {
 // TunnelManager supervises a single resilient SSH client connection and all active
 // reverse-forwarded HTTP/TCP routes on top of it.
 type TunnelManager struct {
-	store    *Store
-	gate     *GateManager
-	notifier *hostNotifier
-	onChange func()
-	now      func() time.Time
+	store          *Store
+	gate           *GateManager
+	notifier       *hostNotifier
+	pluginResolver *pluginPortResolver
+	onChange       func()
+	now            func() time.Time
 
 	wakeCh      chan struct{}
 	reconnectCh chan struct{}
@@ -63,6 +66,7 @@ type TunnelManager struct {
 	reconnectCount      int64
 	lastErr             string
 	client              *ssh.Client
+	activeServer        ServerConfig
 	active              map[string]*activeRouteHandle
 	stats               map[string]*routeRuntimeState
 	wildcardHandle      *activeWildcardHandle
@@ -72,6 +76,12 @@ type TunnelManager struct {
 	wildcardReqs        atomic.Int64
 	wildcardStats       map[string]*routeCounters
 	wasConnected        bool
+}
+
+func (m *TunnelManager) SetHostAPI(hostAPI *hostAPIClient) {
+	m.mu.Lock()
+	m.pluginResolver = newPluginPortResolver(hostAPI)
+	m.mu.Unlock()
 }
 
 func newTunnelManager(store *Store, gate *GateManager, notifier *hostNotifier, onChange func()) *TunnelManager {
@@ -252,6 +262,7 @@ func (m *TunnelManager) superviseLoop(ctx context.Context) {
 		m.mu.Lock()
 		recovered := m.reconnectCount > 0 && !m.wasConnected
 		m.client = client
+		m.activeServer = cfg.Server
 		m.connected = true
 		m.wasConnected = true
 		m.state = "connected"
@@ -487,7 +498,7 @@ func (m *TunnelManager) reconcileRoutes(ctx context.Context, client *ssh.Client)
 	m.mu.Unlock()
 
 	for _, h := range toStop {
-		stopRouteHandle(h)
+		stopRouteHandleWithWatchdog(h, client)
 	}
 
 	// 2. Start newly enabled or updated routes.
@@ -526,11 +537,13 @@ func (m *TunnelManager) reconcileRoutes(ctx context.Context, client *ssh.Client)
 			handler := buildRouteHTTPHandler(r, m.store, m.gate, counters)
 			srv := &http.Server{
 				Handler:           handler,
+				BaseContext:       func(net.Listener) context.Context { return rCtx },
 				ReadHeaderTimeout: 15 * time.Second,
 				IdleTimeout:       120 * time.Second,
 			}
+			trackedLn := newCountingListener(ln, &counters.activeConns)
 			handle.srv = srv
-			trackedLn := &countingListener{Listener: ln, active: &counters.activeConns}
+			handle.trackedLn = trackedLn
 			go func(routeID string) {
 				if err := srv.Serve(trackedLn); err != nil && !errors.Is(err, http.ErrServerClosed) && rCtx.Err() == nil {
 					log.Printf("ssh-tunnel: http route %s stopped: %v", routeID, err)
@@ -589,9 +602,10 @@ func (m *TunnelManager) reconcileWildcard(ctx context.Context, client *ssh.Clien
 		m.wildcardLastErr = ""
 	}
 	already := m.wildcardHandle != nil
+	resolver := m.pluginResolver
 	m.mu.Unlock()
 
-	stopWildcardHandle(toStop)
+	stopWildcardHandleWithWatchdog(toStop, client)
 
 	if !want || already {
 		return
@@ -610,20 +624,22 @@ func (m *TunnelManager) reconcileWildcard(ctx context.Context, client *ssh.Clien
 
 	wcCopy := wc.Clone()
 	wCtx, wCancel := context.WithCancel(ctx)
-	handler := buildWildcardHTTPHandler(wcCopy, m.store, m.gate, m.wildcardCounters, &m.wildcardReqs)
+	handler := buildWildcardHTTPHandler(wcCopy, m.store, m.gate, resolver, m.wildcardCounters, &m.wildcardReqs)
 	srv := &http.Server{
 		Handler:           handler,
+		BaseContext:       func(net.Listener) context.Context { return wCtx },
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	trackedLn := newCountingListener(ln, &m.wildcardActiveConns)
 	handle := &activeWildcardHandle{
 		spec:       wcCopy,
 		remoteAddr: remoteAddr,
 		cancel:     wCancel,
 		ln:         ln,
+		trackedLn:  trackedLn,
 		srv:        srv,
 	}
-	trackedLn := &countingListener{Listener: ln, active: &m.wildcardActiveConns}
 	go func() {
 		if err := srv.Serve(trackedLn); err != nil && !errors.Is(err, http.ErrServerClosed) && wCtx.Err() == nil {
 			log.Printf("ssh-tunnel: wildcard ingress stopped: %v", err)
@@ -639,20 +655,28 @@ func (m *TunnelManager) reconcileWildcard(ctx context.Context, client *ssh.Clien
 		wcCopy.BaseDomain, remoteAddr, countEnabledIngress(wcCopy.Services))
 }
 
-func stopWildcardHandle(h *activeWildcardHandle) {
-	if h == nil {
-		return
-	}
-	if h.cancel != nil {
-		h.cancel()
-	}
-	if h.srv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = h.srv.Shutdown(shutCtx)
+const reconcileCloseWatchdog = 5 * time.Second
+
+func stopHTTPHandleLocal(cancel context.CancelFunc, trackedLn *countingListener, srv *http.Server, ln net.Listener, afterClientClosed bool) {
+	if cancel != nil {
 		cancel()
 	}
-	if h.ln != nil {
-		_ = h.ln.Close()
+	if trackedLn != nil {
+		trackedLn.CloseAll()
+	}
+	if srv != nil {
+		timeout := 2 * time.Second
+		if afterClientClosed {
+			timeout = 500 * time.Millisecond
+		}
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), timeout)
+		_ = srv.Shutdown(shutCtx)
+		shutCancel()
+		if trackedLn != nil {
+			_ = trackedLn.Close()
+		}
+	} else if ln != nil {
+		_ = ln.Close()
 	}
 }
 
@@ -660,16 +684,53 @@ func stopRouteHandle(h *activeRouteHandle) {
 	if h == nil {
 		return
 	}
-	if h.cancel != nil {
-		h.cancel()
+	stopHTTPHandleLocal(h.cancel, h.trackedLn, h.srv, h.ln, false)
+}
+
+func stopWildcardHandle(h *activeWildcardHandle) {
+	if h == nil {
+		return
 	}
-	if h.srv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = h.srv.Shutdown(shutCtx)
-		cancel()
+	stopHTTPHandleLocal(h.cancel, h.trackedLn, h.srv, h.ln, false)
+}
+
+// Live reconcile teardown guards listener close (which sends SSH cancel-tcpip-forward)
+// with a bounded watchdog so a dead WAN cannot stall the supervisor loop.
+func stopRouteHandleWithWatchdog(h *activeRouteHandle, client *ssh.Client) {
+	if h == nil {
+		return
 	}
-	if h.ln != nil {
-		_ = h.ln.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stopRouteHandle(h)
+	}()
+	select {
+	case <-done:
+	case <-time.After(reconcileCloseWatchdog):
+		if client != nil {
+			_ = client.Close()
+		}
+		<-done
+	}
+}
+
+func stopWildcardHandleWithWatchdog(h *activeWildcardHandle, client *ssh.Client) {
+	if h == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stopWildcardHandle(h)
+	}()
+	select {
+	case <-done:
+	case <-time.After(reconcileCloseWatchdog):
+		if client != nil {
+			_ = client.Close()
+		}
+		<-done
 	}
 }
 
@@ -677,6 +738,7 @@ func (m *TunnelManager) closeCurrentClient() {
 	m.mu.Lock()
 	client := m.client
 	m.client = nil
+	m.activeServer = ServerConfig{}
 	m.connected = false
 	m.connectedAt = time.Time{}
 	m.latencyMs = 0
@@ -693,12 +755,35 @@ func (m *TunnelManager) closeCurrentClient() {
 	m.wildcardListening = false
 	m.mu.Unlock()
 
+	// Cancel contexts and close active/hijacked sockets locally FIRST (no SSH round-trip).
 	for _, h := range handles {
-		stopRouteHandle(h)
+		if h.cancel != nil {
+			h.cancel()
+		}
+		if h.trackedLn != nil {
+			h.trackedLn.CloseAll()
+		}
 	}
-	stopWildcardHandle(wcHandle)
+	if wcHandle != nil {
+		if wcHandle.cancel != nil {
+			wcHandle.cancel()
+		}
+		if wcHandle.trackedLn != nil {
+			wcHandle.trackedLn.CloseAll()
+		}
+	}
+
+	// Close ssh.Client BEFORE closing remote listeners so blocked cancel-tcpip-forward
+	// ACKs over a dead PPPoE link unblock immediately without stalling teardown (H5).
 	if client != nil {
 		_ = client.Close()
+	}
+
+	for _, h := range handles {
+		stopHTTPHandleLocal(nil, h.trackedLn, h.srv, h.ln, true)
+	}
+	if wcHandle != nil {
+		stopHTTPHandleLocal(nil, wcHandle.trackedLn, wcHandle.srv, wcHandle.ln, true)
 	}
 }
 
@@ -804,23 +889,28 @@ func (m *TunnelManager) Snapshot(hostAPIAvail bool) StatusResponse {
 
 	wc := cfg.Wildcard
 	wcStatus := WildcardStatus{
-		Enabled:       wc.Enabled,
-		BaseDomain:    wc.BaseDomain,
-		RemoteBind:    wc.RemoteBind,
-		RemotePort:    wc.RemotePort,
-		Listening:     m.wildcardListening,
-		TotalRequests: m.wildcardReqs.Load(),
-		LastError:     m.wildcardLastErr,
-		Services:      make([]IngressServiceStatus, 0, len(wc.Services)),
+		Enabled:               wc.Enabled,
+		BaseDomain:            wc.BaseDomain,
+		RemoteBind:            wc.RemoteBind,
+		RemotePort:            wc.RemotePort,
+		ExternalAuthConfirmed: wc.ExternalAuthConfirmed,
+		Listening:             m.wildcardListening,
+		TotalRequests:         m.wildcardReqs.Load(),
+		LastError:             m.wildcardLastErr,
+		Services:              make([]IngressServiceStatus, 0, len(wc.Services)),
 	}
 	for _, svc := range wc.Services {
 		scheme := svc.TargetScheme
 		if scheme == "" {
 			scheme = "http"
 		}
+		resolved := scheme + "://" + net.JoinHostPort(resolveRouteTargetHost(serviceToRoute(svc), lanIP), strconv.Itoa(svc.TargetPort))
+		if svc.PluginID != "" {
+			resolved = "插件动态端口 (" + svc.PluginID + ")"
+		}
 		ss := IngressServiceStatus{
 			IngressService: svc,
-			ResolvedTarget: scheme + "://" + net.JoinHostPort(resolveRouteTargetHost(serviceToRoute(svc), lanIP), strconv.Itoa(svc.TargetPort)),
+			ResolvedTarget: resolved,
 		}
 		if wc.BaseDomain != "" && svc.Subdomain != "" {
 			ss.FQDN = svc.Subdomain + "." + wc.BaseDomain
@@ -845,8 +935,38 @@ func (m *TunnelManager) Snapshot(hostAPIAvail bool) StatusResponse {
 	return resp
 }
 
-func (m *TunnelManager) isRemoteSpecListening(spec string) bool {
+func (m *TunnelManager) isSameLiveSession(srv ServerConfig) bool {
 	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.connected {
+		return false
+	}
+	portA := srv.Port
+	if portA == 0 {
+		portA = 22
+	}
+	portB := m.activeServer.Port
+	if portB == 0 {
+		portB = 22
+	}
+	userA := strings.TrimSpace(srv.User)
+	if userA == "" {
+		userA = "zte-tunnel"
+	}
+	userB := strings.TrimSpace(m.activeServer.User)
+	if userB == "" {
+		userB = "zte-tunnel"
+	}
+	return strings.EqualFold(strings.TrimSpace(srv.Host), strings.TrimSpace(m.activeServer.Host)) &&
+		portA == portB &&
+		userA == userB
+}
+
+func (m *TunnelManager) isRemoteSpecListening(srv ServerConfig, spec string) bool {
+	if !m.isSameLiveSession(srv) {
 		return false
 	}
 	m.mu.Lock()
@@ -1036,9 +1156,10 @@ func (m *TunnelManager) TestConnection(ctx context.Context, srv ServerConfig) Co
 	var rejected []string
 	var details []string
 	var tested []string
+	var skipped []string
 	for _, spec := range specs {
-		if m.isRemoteSpecListening(spec) {
-			tested = append(tested, spec)
+		if m.isRemoteSpecListening(srv, spec) {
+			skipped = append(skipped, spec)
 			continue
 		}
 		ln, lerr := client.Listen("tcp", spec)
@@ -1061,13 +1182,18 @@ func (m *TunnelManager) TestConnection(ctx context.Context, srv ServerConfig) Co
 			HostKeyType:   gotType,
 			HostKeySHA256: gotFP,
 			TestedPorts:   tested,
+			SkippedPorts:  skipped,
 			RejectedPorts: rejected,
 		}
 	}
 
 	msg := fmt.Sprintf("连接测试通过（%s · 延迟 %dms）", gotType, rttMs)
-	if len(tested) > 0 {
+	if len(tested) > 0 && len(skipped) > 0 {
+		msg = fmt.Sprintf("连接与 %d 个映射端口全部通过，另 %d 个运行中端口已跳过重复绑定探测（%s · 延迟 %dms）", len(tested), len(skipped), gotType, rttMs)
+	} else if len(tested) > 0 {
 		msg = fmt.Sprintf("连接与 %d 个映射端口全部通过（%s · 延迟 %dms）", len(tested), gotType, rttMs)
+	} else if len(skipped) > 0 {
+		msg = fmt.Sprintf("连接测试通过（%d 个运行中端口已跳过重复绑定探测 · %s · 延迟 %dms）", len(skipped), gotType, rttMs)
 	}
 	return ConnectionTestResult{
 		OK:            true,
@@ -1077,6 +1203,7 @@ func (m *TunnelManager) TestConnection(ctx context.Context, srv ServerConfig) Co
 		HostKeyType:   gotType,
 		HostKeySHA256: gotFP,
 		TestedPorts:   tested,
+		SkippedPorts:  skipped,
 	}
 }
 

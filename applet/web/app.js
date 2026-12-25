@@ -14,6 +14,7 @@
     activeTab: "vps",
     editingID: null,
     serverCardTouched: false,
+    serverFormDirty: false,
     lastConnected: false,
     wcDirty: false,
     wcDraft: {
@@ -21,6 +22,7 @@
       base_domain: "",
       remote_bind: "127.0.0.1",
       remote_port: 19443,
+      external_auth_confirmed: false,
       services: [],
     },
     pollTimer: null,
@@ -225,6 +227,7 @@
       base_domain: src.base_domain || (state.status && state.status.server && state.status.server.public_domain) || "",
       remote_bind: src.remote_bind || "127.0.0.1",
       remote_port: src.remote_port || 19443,
+      external_auth_confirmed: Boolean(src.external_auth_confirmed),
       services: (src.services || []).map((svc) => ({
         id: svc.id || "",
         name: svc.name || "",
@@ -233,13 +236,22 @@
         enabled: svc.enabled !== false,
         target_scheme: svc.target_scheme || "http",
         target_host: svc.target_host || "127.0.0.1",
-        target_port: svc.target_port || 8080,
+        target_port: svc.target_port || 0,
         rewrite_host: Boolean(svc.rewrite_host),
         block_mcp: Boolean(svc.block_mcp),
         require_gate: Boolean(svc.require_gate),
         insecure_skip_verify: Boolean(svc.insecure_skip_verify),
       })),
     };
+  }
+
+  function syncServerDirtyUI() {
+    const hint = $("step2-dirty-hint");
+    if (hint) hint.hidden = !state.serverFormDirty;
+    const copyAuth = $("btn-copy-authline");
+    const copyScript = $("btn-copy-vps-script");
+    if (copyAuth) copyAuth.disabled = state.serverFormDirty;
+    if (copyScript) copyScript.disabled = state.serverFormDirty;
   }
 
   function renderStatus() {
@@ -297,9 +309,9 @@
     }
     state.lastConnected = Boolean(s.connected);
 
-    // Populate server form only when not actively focused inside it.
+    // Populate server form only when clean and not actively focused inside it (M5).
     const srvCard = $("server-card");
-    if (!srvCard.contains(document.activeElement)) {
+    if (!state.serverFormDirty && !srvCard.contains(document.activeElement)) {
       $("srv-host").value = s.server.host || "";
       $("srv-port").value = s.server.port || 22;
       $("srv-user").value = s.server.user || "zte-tunnel";
@@ -309,6 +321,7 @@
       $("srv-fingerprint").value = s.server.host_key_sha256 || "";
       $("srv-keytype").value = s.server.host_key_type || "";
     }
+    syncServerDirtyUI();
     $("auth-line-pre").textContent = s.authorized_keys_line || s.public_key || "";
 
     // Populate gate form when not actively editing it.
@@ -517,26 +530,31 @@
   }
 
   function resolvePluginTarget(p) {
-    if (p.active_admin_port && p.active_admin_port > 0) {
+    if (p.active_admin_port && p.active_admin_port >= 1 && p.active_admin_port <= 65535) {
       return {
+        scheme: "http",
         host: "127.0.0.1",
         port: p.active_admin_port,
-        note: `127.0.0.1:${p.active_admin_port}`,
+        note: `动态 HTTP:${p.active_admin_port}`,
       };
     }
-    const lanPorts = Array.isArray(p.lan_ports) ? p.lan_ports : [];
-    for (const lp of lanPorts) {
-      const m = /^([1-9][0-9]{0,4})\/tcp$/i.exec(String(lp).trim());
-      if (m) {
-        const port = parseInt(m[1], 10);
-        if (port >= 1 && port <= 65535) {
-          return {
-            host: "__LAN_IP__",
-            port,
-            note: `LAN:${port}`,
-          };
+    const raw = String(p.direct_ui_url || "").trim();
+    if (raw) {
+      try {
+        const u = new URL(raw);
+        if ((u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password) {
+          const scheme = u.protocol.slice(0, -1);
+          const port = u.port ? parseInt(u.port, 10) : (scheme === "https" ? 443 : 80);
+          if (port >= 1 && port <= 65535) {
+            return {
+              scheme,
+              host: u.hostname,
+              port,
+              note: `动态 ${scheme.toUpperCase()}:${port}`,
+            };
+          }
         }
-      }
+      } catch (_) {}
     }
     return null;
   }
@@ -588,7 +606,7 @@
                 plugin_id: p.id,
                 subdomain: uniqueSubdomain(p.id),
                 enabled: true,
-                target_scheme: "http",
+                target_scheme: target.scheme || "http",
                 target_host: target.host,
                 target_port: target.port,
                 rewrite_host: false,
@@ -709,6 +727,31 @@
       enLabel.appendChild(titleText);
       left.appendChild(enLabel);
 
+      const needsAuth = Boolean(svc.require_gate || svc.plugin_id);
+      const gateOn = Boolean(state.status && state.status.gate && state.status.gate.enabled);
+      const authBadge = document.createElement("span");
+      if (!needsAuth) {
+        authBadge.className = "badge muted";
+        authBadge.textContent = "无门禁";
+      } else if (gateOn) {
+        authBadge.className = "badge green";
+        authBadge.textContent = "门禁已保护";
+      } else if (state.wcDraft.external_auth_confirmed) {
+        authBadge.className = "badge blue";
+        authBadge.textContent = "已确认外部认证";
+      } else {
+        authBadge.className = "badge red";
+        authBadge.textContent = "需开启门禁";
+      }
+      left.appendChild(authBadge);
+
+      if (svc.plugin_id) {
+        const dynBadge = document.createElement("span");
+        dynBadge.className = "badge muted";
+        dynBadge.textContent = "动态端口";
+        left.appendChild(dynBadge);
+      }
+
       const urlStr = safeHTTPSURL(svc.subdomain, baseDomain);
       if (urlStr) {
         if (svc.enabled && liveListening && live && live.enabled) {
@@ -777,6 +820,7 @@
         if (opts.placeholder) inp.placeholder = opts.placeholder;
         if (opts.min !== undefined) inp.min = String(opts.min);
         if (opts.max !== undefined) inp.max = String(opts.max);
+        if (opts.disabled) inp.disabled = true;
         inp.addEventListener("input", () => {
           state.wcDirty = true;
           onChange(inp.value);
@@ -813,12 +857,12 @@
       schWrap.appendChild(schSel);
       fields.appendChild(schWrap);
 
-      fields.appendChild(makeInput("内网地址", svc.target_host || "", "text", (v) => {
+      fields.appendChild(makeInput("内网地址", svc.plugin_id ? "宿主动态解析" : (svc.target_host || ""), "text", (v) => {
         svc.target_host = v.trim();
-      }, { mono: true, placeholder: "127.0.0.1" }));
-      fields.appendChild(makeInput("端口", String(svc.target_port || ""), "number", (v) => {
+      }, { mono: true, placeholder: "127.0.0.1", disabled: Boolean(svc.plugin_id) }));
+      fields.appendChild(makeInput("端口", svc.plugin_id ? "" : String(svc.target_port || ""), "number", (v) => {
         svc.target_port = parseInt(v, 10) || 0;
-      }, { mono: true, min: 1, max: 65535 }));
+      }, { mono: true, min: 1, max: 65535, placeholder: svc.plugin_id ? "自动" : "", disabled: Boolean(svc.plugin_id) }));
 
       item.appendChild(fields);
 
@@ -840,7 +884,10 @@
         lbl.appendChild(sp);
         return lbl;
       };
-      flags.appendChild(makeFlag("内建门禁", svc.require_gate, (v) => { svc.require_gate = v; }));
+      flags.appendChild(makeFlag("内建门禁", svc.require_gate, (v) => {
+        svc.require_gate = v;
+        renderWildcardServices();
+      }));
       flags.appendChild(makeFlag("拦截 MCP/HA", svc.block_mcp, (v) => { svc.block_mcp = v; }));
       flags.appendChild(makeFlag("改写 Host（原厂 :80）", svc.rewrite_host, (v) => { svc.rewrite_host = v; }));
       flags.appendChild(makeFlag("跳过自签 TLS", svc.insecure_skip_verify, (v) => { svc.insecure_skip_verify = v; }));
@@ -888,6 +935,8 @@
       $("wc-domain").value = state.wcDraft.base_domain || "";
       $("wc-bind").value = state.wcDraft.remote_bind || "127.0.0.1";
       $("wc-port").value = state.wcDraft.remote_port || 19443;
+      const extAuth = $("wc-external-auth");
+      if (extAuth) extAuth.checked = Boolean(state.wcDraft.external_auth_confirmed);
       renderWildcardServices();
     }
     renderWildcardPlugins();
@@ -1102,6 +1151,8 @@
     const body = { server: readServerForm() };
     if (enableNow !== undefined) body.enabled = enableNow;
     state.status = await api("api/server", { method: "PUT", body });
+    state.serverFormDirty = false;
+    syncServerDirtyUI();
     if (enableNow) {
       state.serverCardTouched = true;
     }
@@ -1154,6 +1205,17 @@
       syncHeight();
     });
 
+    ["srv-host", "srv-port", "srv-user", "srv-domain", "srv-keepalive", "srv-miss", "srv-fingerprint", "srv-keytype"].forEach((id) => {
+      const inp = $(id);
+      if (!inp) return;
+      const markDirty = () => {
+        state.serverFormDirty = true;
+        syncServerDirtyUI();
+      };
+      inp.addEventListener("input", markDirty);
+      inp.addEventListener("change", markDirty);
+    });
+
     $("btn-probe-hostkey").addEventListener("click", async () => {
       const host = $("srv-host").value.trim();
       const port = parseInt($("srv-port").value, 10) || 22;
@@ -1171,7 +1233,9 @@
         });
         $("srv-fingerprint").value = res.fingerprint_sha256 || "";
         $("srv-keytype").value = res.key_type || "";
-        showNotice(`探测成功（${res.key_type} · 延迟 ${res.latency_ms}ms），请继续完成第 2、3 步`, "success");
+        state.serverFormDirty = true;
+        syncServerDirtyUI();
+        showNotice(`探测成功（${res.key_type} · 延迟 ${res.latency_ms}ms），请先保存第 1 步再复制第 2 步授权脚本`, "success");
       } catch (err) {
         showNotice(`探测失败：${err.message}`, "error");
       } finally {
@@ -1218,9 +1282,17 @@
     });
 
     $("btn-copy-authline").addEventListener("click", () => {
+      if (state.serverFormDirty) {
+        showNotice("请先保存第 1 步 VPS 设置，再复制最新授权行", "warn");
+        return;
+      }
       copyText(state.status && state.status.authorized_keys_line, "已复制受限 authorized_keys 行");
     });
     $("btn-copy-vps-script").addEventListener("click", async () => {
+      if (state.serverFormDirty) {
+        showNotice("请先保存第 1 步 VPS 设置，再复制最新加固脚本", "warn");
+        return;
+      }
       try {
         if (!state.guides || !state.guides.vps_setup_script) {
           await loadGuides();
@@ -1322,6 +1394,11 @@
       state.wcDirty = true;
       state.wcDraft.remote_port = parseInt(e.target.value, 10) || 19443;
     });
+    $("wc-external-auth").addEventListener("change", (e) => {
+      state.wcDirty = true;
+      state.wcDraft.external_auth_confirmed = e.target.checked;
+      renderWildcardServices();
+    });
 
     $("btn-wc-add-panel").addEventListener("click", () => {
       addIngressShortcut({
@@ -1383,6 +1460,7 @@
         base_domain: normalizeBaseDomain($("wc-domain").value),
         remote_bind: $("wc-bind").value,
         remote_port: parseInt($("wc-port").value, 10) || 19443,
+        external_auth_confirmed: $("wc-external-auth").checked,
         services: state.wcDraft.services.map((svc) => ({
           id: svc.id,
           name: String(svc.name || "").trim(),
