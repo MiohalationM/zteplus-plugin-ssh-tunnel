@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -282,8 +283,7 @@ func (m *TunnelManager) dialSSH(ctx context.Context, srv ServerConfig, signer ss
 
 	addr := net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port))
 	start := time.Now()
-	var dialer net.Dialer
-	rawConn, err := dialer.DialContext(dialCtx, "tcp", addr)
+	rawConn, err := dialTCPWithLoopbackDNSFallback(dialCtx, addr)
 	if err != nil {
 		return nil, 0, fmt.Errorf("TCP 连接失败: %w", err)
 	}
@@ -678,6 +678,93 @@ func (m *TunnelManager) Snapshot(hostAPIAvail bool) StatusResponse {
 
 	resp.Routes = routes
 	return resp
+}
+
+const (
+	defaultLoopbackDNSPortNum = 1054
+	loopbackDNSTimeout        = 3 * time.Second
+)
+
+var primaryTCPDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, network, addr)
+}
+
+func defaultLoopbackDNSPort() int {
+	v := strings.TrimSpace(os.Getenv("RPKG_DNS_PORT"))
+	if p, err := strconv.Atoi(v); err == nil && p >= 1 && p <= 65535 {
+		return p
+	}
+	return defaultLoopbackDNSPortNum
+}
+
+func isLiteralIPHost(host string) bool {
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	return net.ParseIP(host) != nil
+}
+
+// dialTCPWithLoopbackDNSFallback dials addr using the system resolver first.
+// On cold boot when /etc/resolv.conf is empty, hostnames fall back to ZTEPlus's
+// local loopback DNS (127.0.0.1:$RPKG_DNS_PORT, default 1054).
+func dialTCPWithLoopbackDNSFallback(ctx context.Context, addr string) (net.Conn, error) {
+	conn, primaryErr := primaryTCPDial(ctx, "tcp", addr)
+	if primaryErr == nil {
+		return conn, nil
+	}
+	if ctx.Err() != nil {
+		return nil, primaryErr
+	}
+	host, port, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil || host == "" || isLiteralIPHost(host) {
+		return nil, primaryErr
+	}
+
+	dnsPort := defaultLoopbackDNSPort()
+	dnsAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(dnsPort))
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(rctx context.Context, network, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: loopbackDNSTimeout}
+			switch network {
+			case "tcp", "tcp4", "tcp6":
+				network = "tcp4"
+			default:
+				network = "udp4"
+			}
+			return d.DialContext(rctx, network, dnsAddr)
+		},
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, loopbackDNSTimeout)
+	ips, lookupErr := resolver.LookupIPAddr(lookupCtx, host)
+	cancel()
+	if lookupErr != nil || len(ips) == 0 {
+		if lookupErr != nil {
+			return nil, fmt.Errorf("%w (loopback DNS %s lookup failed: %v)", primaryErr, dnsAddr, lookupErr)
+		}
+		return nil, fmt.Errorf("%w (loopback DNS %s returned no addresses)", primaryErr, dnsAddr)
+	}
+
+	var (
+		d       net.Dialer
+		lastErr error
+	)
+	for _, ip := range ips {
+		if ctx.Err() != nil {
+			break
+		}
+		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("%w (loopback DNS %s fallback dial failed: %v)", primaryErr, dnsAddr, lastErr)
+	}
+	return nil, primaryErr
 }
 
 func waitOrWake(ctx context.Context, d time.Duration, ch1, ch2 <-chan struct{}) bool {

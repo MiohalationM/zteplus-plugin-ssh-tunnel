@@ -129,8 +129,7 @@ func probeSSHHostKey(ctx context.Context, host string, port int) (*HostKeyProbeR
 
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	start := time.Now()
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(probeCtx, "tcp", addr)
+	conn, err := dialTCPWithLoopbackDNSFallback(probeCtx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("连接 %s 失败: %w", addr, err)
 	}

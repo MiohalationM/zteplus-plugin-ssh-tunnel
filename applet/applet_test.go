@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -915,7 +917,7 @@ func TestHostAPIAdminUnixSocketAndGuides(t *testing.T) {
 	// Verify SSE event subscription fires callback.
 	evCh := make(chan string, 2)
 	sseCtx, sseCancel := context.WithCancel(context.Background())
-	go hostAPI.SubscribeEvents(sseCtx, func(ev string) { evCh <- ev })
+	go hostAPI.SubscribeEvents(sseCtx, func(ev string, _ []byte) { evCh <- ev })
 	select {
 	case ev := <-evCh:
 		if ev != "wan_ip_changed" {
@@ -1057,4 +1059,281 @@ func TestHostAPIAdminUnixSocketAndGuides(t *testing.T) {
 		t.Fatalf("summary was not posted to host API: %+v", gotSummary)
 	}
 	mu.Unlock()
+}
+
+// ---- 6. SSE wan_changed payload handling & cold-boot loopback DNS fallback ----
+
+func TestSSEWANChangedAndReconnectHandling(t *testing.T) {
+	sseBody := strings.Join([]string{
+		": connected",
+		"",
+		"event: wan_changed",
+		`data: {"iface":"ppp0","up":true}`,
+		"",
+		"event: wan_changed",
+		`data: {"iface":"ppp0","up":false}`,
+		"",
+		"event: wan_changed",
+		`data: {"type":"wan_changed","time":"2026-12-25T07:00:00Z","payload":{"iface":"ppp0","up":false}}`,
+		"",
+		"event: wan_changed",
+		`data: {"type":"wan_changed","time":"2026-12-25T07:00:01Z","payload":{"iface":"ppp0","up":true}}`,
+		"",
+		"event: wan_changed",
+		`data: {"iface":"ppp0",`,
+		`data: "up":true}`,
+		"",
+		"event: wan_ip_changed",
+		`data: {}`,
+		"",
+		"event: wan_reconnected",
+		`data: {}`,
+		"",
+		"event: device_online",
+		`data: {"ip":"192.168.5.10"}`,
+		"",
+		"",
+	}, "\n")
+
+	mockHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-sse-token" || r.URL.Path != "/v1/events" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseBody)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+	}))
+	defer mockHost.Close()
+
+	type gotEvent struct {
+		evType string
+		data   string
+		reconn bool
+	}
+	var (
+		mu     sync.Mutex
+		events []gotEvent
+	)
+	doneCh := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hostAPI := newHostAPIClient(mockHost.URL, "test-sse-token")
+	if err := hostAPI.readEventStream(ctx, func(evType string, data []byte) {
+		reconn := handleHostEvent(evType, data, func() {})
+		mu.Lock()
+		events = append(events, gotEvent{evType: evType, data: string(data), reconn: reconn})
+		if len(events) == 8 {
+			close(doneCh)
+		}
+		mu.Unlock()
+	}); err != nil {
+		t.Fatalf("readEventStream: %v", err)
+	}
+
+	select {
+	case <-doneCh:
+	default:
+		t.Fatalf("expected 8 SSE events, got %d: %+v", len(events), events)
+	}
+
+	want := []gotEvent{
+		{evType: "wan_changed", data: `{"iface":"ppp0","up":true}`, reconn: true},
+		{evType: "wan_changed", data: `{"iface":"ppp0","up":false}`, reconn: false},
+		{evType: "wan_changed", data: `{"type":"wan_changed","time":"2026-12-25T07:00:00Z","payload":{"iface":"ppp0","up":false}}`, reconn: false},
+		{evType: "wan_changed", data: `{"type":"wan_changed","time":"2026-12-25T07:00:01Z","payload":{"iface":"ppp0","up":true}}`, reconn: true},
+		{evType: "wan_changed", data: "{\"iface\":\"ppp0\",\n\"up\":true}", reconn: true},
+		{evType: "wan_ip_changed", data: `{}`, reconn: true},
+		{evType: "wan_reconnected", data: `{}`, reconn: true},
+		{evType: "device_online", data: `{"ip":"192.168.5.10"}`, reconn: false},
+	}
+	for i, w := range want {
+		if events[i] != w {
+			t.Fatalf("event[%d] = %+v, want %+v", i, events[i], w)
+		}
+	}
+}
+
+func startTestUDPResolver(t *testing.T, answers map[string]net.IP) (int, func() []string) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var (
+		mu      sync.Mutex
+		queries []string
+	)
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			// Parse single DNS question QNAME.
+			idx := 12
+			var labels []string
+			for idx < n {
+				l := int(buf[idx])
+				idx++
+				if l == 0 {
+					break
+				}
+				if idx+l > n {
+					idx = n + 1
+					break
+				}
+				labels = append(labels, string(buf[idx:idx+l]))
+				idx += l
+			}
+			if idx+4 > n {
+				continue
+			}
+			qname := strings.ToLower(strings.Join(labels, "."))
+			qtype := binary.BigEndian.Uint16(buf[idx : idx+2])
+			qEnd := idx + 4
+
+			mu.Lock()
+			queries = append(queries, fmt.Sprintf("%s:%d", qname, qtype))
+			mu.Unlock()
+
+			var resp []byte
+			resp = append(resp, buf[0], buf[1]) // ID
+			resp = append(resp, 0x81, 0x80)     // QR=1, RD=1, RA=1, NOERROR
+			resp = append(resp, 0x00, 0x01)     // QDCOUNT=1
+			ip, ok := answers[qname]
+			if ok && qtype == 1 && ip.To4() != nil {
+				resp = append(resp, 0x00, 0x01) // ANCOUNT=1
+			} else {
+				resp = append(resp, 0x00, 0x00) // ANCOUNT=0
+			}
+			resp = append(resp, 0x00, 0x00, 0x00, 0x00) // NSCOUNT=0, ARCOUNT=0
+			resp = append(resp, buf[12:qEnd]...)
+			if ok && qtype == 1 && ip.To4() != nil {
+				resp = append(resp, 0xC0, 0x0C)             // NAME pointer to offset 12
+				resp = append(resp, 0x00, 0x01, 0x00, 0x01) // TYPE=A, CLASS=IN
+				resp = append(resp, 0x00, 0x00, 0x00, 0x3C) // TTL=60
+				resp = append(resp, 0x00, 0x04)             // RDLENGTH=4
+				resp = append(resp, ip.To4()...)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	return pc.LocalAddr().(*net.UDPAddr).Port, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(queries))
+		copy(out, queries)
+		return out
+	}
+}
+
+func TestDialTCPWithLoopbackDNSFallback(t *testing.T) {
+	// Verify defaultLoopbackDNSPort parsing.
+	t.Setenv("RPKG_DNS_PORT", "")
+	if got := defaultLoopbackDNSPort(); got != 1054 {
+		t.Fatalf("empty RPKG_DNS_PORT -> %d, want 1054", got)
+	}
+	t.Setenv("RPKG_DNS_PORT", "invalid")
+	if got := defaultLoopbackDNSPort(); got != 1054 {
+		t.Fatalf("invalid RPKG_DNS_PORT -> %d, want 1054", got)
+	}
+
+	// Local TCP echo target representing the remote VPS SSH endpoint.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	targetPort := ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	const fakeHost = "vps.coldboot.test"
+	dnsPort, getQueries := startTestUDPResolver(t, map[string]net.IP{
+		fakeHost: net.ParseIP("127.0.0.1"),
+	})
+	t.Setenv("RPKG_DNS_PORT", strconv.Itoa(dnsPort))
+	if got := defaultLoopbackDNSPort(); got != dnsPort {
+		t.Fatalf("RPKG_DNS_PORT=%d -> %d", dnsPort, got)
+	}
+
+	origDial := primaryTCPDial
+	t.Cleanup(func() { primaryTCPDial = origDial })
+	primaryErr := errors.New("dial tcp: lookup vps.coldboot.test on [::1]:53: connection refused")
+	primaryTCPDial = func(context.Context, string, string) (net.Conn, error) {
+		return nil, primaryErr
+	}
+
+	// 1) Hostname falls back to loopback UDP DNS and connects to resolved IP.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := dialTCPWithLoopbackDNSFallback(ctx, net.JoinHostPort(fakeHost, strconv.Itoa(targetPort)))
+	if err != nil {
+		t.Fatalf("dialTCPWithLoopbackDNSFallback: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Write([]byte("DNS-OK")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	echo, err := io.ReadAll(conn)
+	if err != nil || string(echo) != "DNS-OK" {
+		t.Fatalf("echo = %q err=%v", string(echo), err)
+	}
+	queries := getQueries()
+	if len(queries) == 0 {
+		t.Fatal("expected loopback DNS server to receive query")
+	}
+	sawA := false
+	for _, q := range queries {
+		if q == fakeHost+":1" {
+			sawA = true
+		}
+	}
+	if !sawA {
+		t.Fatalf("expected A query for %s, got %v", fakeHost, queries)
+	}
+
+	// 2) Literal IP skips loopback DNS fallback and returns primaryErr directly.
+	queriesBefore := len(getQueries())
+	if _, err := dialTCPWithLoopbackDNSFallback(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(targetPort))); !errors.Is(err, primaryErr) {
+		t.Fatalf("literal IP err = %v, want %v", err, primaryErr)
+	}
+	if got := len(getQueries()); got != queriesBefore {
+		t.Fatalf("literal IP unexpectedly queried loopback DNS: before=%d after=%d", queriesBefore, got)
+	}
+
+	// 3) Canceled context skips loopback DNS fallback and returns primaryErr directly.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := dialTCPWithLoopbackDNSFallback(canceledCtx, net.JoinHostPort(fakeHost, strconv.Itoa(targetPort))); !errors.Is(err, primaryErr) {
+		t.Fatalf("canceled ctx err = %v, want %v", err, primaryErr)
+	}
+	if got := len(getQueries()); got != queriesBefore {
+		t.Fatalf("canceled ctx unexpectedly queried loopback DNS: before=%d after=%d", queriesBefore, got)
+	}
 }

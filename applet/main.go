@@ -3,6 +3,7 @@
 package applet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -193,15 +194,13 @@ func Main() {
 	summary.start(ctx)
 
 	if hostAPI.Enabled() {
-		go hostAPI.SubscribeEvents(ctx, func(evType string) {
-			switch evType {
-			case "wan_ip_changed", "wan_reconnected":
-				log.Printf("ssh-tunnel: received host event %q, triggering immediate reconnect", evType)
+		go hostAPI.SubscribeEvents(ctx, func(evType string, data []byte) {
+			handleHostEvent(evType, data, func() {
 				if liveIP, err := hostAPI.FetchLANIP(ctx); err == nil && liveIP != "" {
 					store.SetLANIP(liveIP)
 				}
 				tunnel.TriggerReconnect()
-			}
+			})
 		})
 	}
 
@@ -232,6 +231,75 @@ func Main() {
 
 	summary.stop()
 	tunnel.Stop()
+}
+
+type wanChangedPayload struct {
+	Iface   string `json:"iface"`
+	Up      *bool  `json:"up"`
+	Payload *struct {
+		Iface string `json:"iface"`
+		Up    *bool  `json:"up"`
+	} `json:"payload"`
+}
+
+func parseWANChangedPayload(data []byte) (up *bool, iface string) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, ""
+	}
+	var ev wanChangedPayload
+	if err := json.Unmarshal(trimmed, &ev); err != nil {
+		return nil, ""
+	}
+	up = ev.Up
+	iface = strings.TrimSpace(ev.Iface)
+	// ZTEPlus host wraps event fields inside {"type":...,"time":...,"payload":{...}}.
+	if ev.Payload != nil {
+		if ev.Payload.Up != nil {
+			up = ev.Payload.Up
+		}
+		if pIface := strings.TrimSpace(ev.Payload.Iface); pIface != "" {
+			iface = pIface
+		}
+	}
+	return up, iface
+}
+
+func handleHostEvent(evType string, data []byte, onReconnect func()) bool {
+	switch evType {
+	case "wan_changed":
+		up, iface := parseWANChangedPayload(data)
+		if up != nil && !*up {
+			if iface != "" {
+				log.Printf("ssh-tunnel: received host event %q (iface=%s, up=false), skipping reconnect", evType, iface)
+			} else {
+				log.Printf("ssh-tunnel: received host event %q (up=false), skipping reconnect", evType)
+			}
+			return false
+		}
+		switch {
+		case up != nil && iface != "":
+			log.Printf("ssh-tunnel: received host event %q (iface=%s, up=%t), triggering immediate reconnect", evType, iface, *up)
+		case up != nil:
+			log.Printf("ssh-tunnel: received host event %q (up=%t), triggering immediate reconnect", evType, *up)
+		case iface != "":
+			log.Printf("ssh-tunnel: received host event %q (iface=%s), triggering immediate reconnect", evType, iface)
+		default:
+			log.Printf("ssh-tunnel: received host event %q, triggering immediate reconnect", evType)
+		}
+		if onReconnect != nil {
+			onReconnect()
+		}
+		return true
+	case "wan_ip_changed", "wan_reconnected":
+		log.Printf("ssh-tunnel: received host event %q, triggering immediate reconnect", evType)
+		if onReconnect != nil {
+			onReconnect()
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func bindAdminListener(socketPath, listenAddr string) (net.Listener, func(), error) {

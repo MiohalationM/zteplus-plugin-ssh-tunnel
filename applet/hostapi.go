@@ -140,7 +140,7 @@ func (c *hostAPIClient) FetchDevices(ctx context.Context) ([]LANDevice, error) {
 }
 
 // SubscribeEvents maintains a long-lived SSE stream to $RPKG_HOST_API/v1/events.
-func (c *hostAPIClient) SubscribeEvents(ctx context.Context, onEvent func(eventType string)) {
+func (c *hostAPIClient) SubscribeEvents(ctx context.Context, onEvent func(eventType string, data []byte)) {
 	if !c.Enabled() || onEvent == nil {
 		return
 	}
@@ -167,7 +167,7 @@ func (c *hostAPIClient) SubscribeEvents(ctx context.Context, onEvent func(eventT
 	}
 }
 
-func (c *hostAPIClient) readEventStream(ctx context.Context, onEvent func(eventType string)) error {
+func (c *hostAPIClient) readEventStream(ctx context.Context, onEvent func(eventType string, data []byte)) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/events", nil)
 	if err != nil {
 		return err
@@ -186,13 +186,19 @@ func (c *hostAPIClient) readEventStream(ctx context.Context, onEvent func(eventT
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 4096), 64*1024)
 	curEvent := ""
+	var dataLines []string
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
 			if curEvent != "" {
-				onEvent(curEvent)
-				curEvent = ""
+				var data []byte
+				if len(dataLines) > 0 {
+					data = []byte(strings.Join(dataLines, "\n"))
+				}
+				onEvent(curEvent, data)
 			}
+			curEvent = ""
+			dataLines = nil
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
@@ -200,6 +206,12 @@ func (c *hostAPIClient) readEventStream(ctx context.Context, onEvent func(eventT
 		}
 		if strings.HasPrefix(line, "event:") {
 			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			val := strings.TrimPrefix(line, "data:")
+			val = strings.TrimPrefix(val, " ")
+			dataLines = append(dataLines, val)
 		}
 	}
 	return scanner.Err()
