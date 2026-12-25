@@ -12,6 +12,7 @@ PORT="${RPKG_ADMIN_PORT:-9124}"
 LISTEN="127.0.0.1:${PORT}"
 
 mkdir -p "${RUNTIME_DIR}" "${DATA_DIR}"
+export GOMEMLIMIT="${GOMEMLIMIT:-20MiB}" GOMAXPROCS="${GOMAXPROCS:-1}"
 
 run_with_args() {
   if [ -n "${SOCKET}" ]; then
@@ -53,7 +54,7 @@ if [ ! -f "${SRC}" ]; then
 fi
 
 calc_stamp() {
-  for sum in sha256sum cksum; do
+  for sum in sha256sum cksum md5sum; do
     if line="$("$sum" < "$1" 2>/dev/null)" && [ -n "$line" ]; then
       printf '%s\n' "${line%% *}"
       return 0
