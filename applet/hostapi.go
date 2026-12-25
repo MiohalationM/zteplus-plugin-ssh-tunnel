@@ -139,6 +139,49 @@ func (c *hostAPIClient) FetchDevices(ctx context.Context) ([]LANDevice, error) {
 	return out, nil
 }
 
+// FetchPlugins calls GET $RPKG_HOST_API/v1/plugins (RPKG v1.2 scope plugins:read).
+// Older 2.1.x hosts returning 404 or 403 degrade gracefully with supported=false and nil error.
+func (c *hostAPIClient) FetchPlugins(ctx context.Context) ([]HostPlugin, bool, error) {
+	if !c.Enabled() {
+		return []HostPlugin{}, false, nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.baseURL+"/v1/plugins", nil)
+	if err != nil {
+		return []HostPlugin{}, false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return []HostPlugin{}, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return []HostPlugin{}, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return []HostPlugin{}, false, fmt.Errorf("host plugins api HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Plugins []HostPlugin `json:"plugins"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload); err != nil {
+		return []HostPlugin{}, false, err
+	}
+	out := make([]HostPlugin, 0, len(payload.Plugins))
+	for _, p := range payload.Plugins {
+		p.ID = strings.TrimSpace(p.ID)
+		if p.ID == "" {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, true, nil
+}
+
 // SubscribeEvents maintains a long-lived SSE stream to $RPKG_HOST_API/v1/events.
 func (c *hostAPIClient) SubscribeEvents(ctx context.Context, onEvent func(eventType string, data []byte)) {
 	if !c.Enabled() || onEvent == nil {

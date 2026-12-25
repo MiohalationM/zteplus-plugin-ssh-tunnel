@@ -16,11 +16,12 @@ import (
 )
 
 var (
-	routeIDRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
-	sshUserRE   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	subdomainRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-	domainRE    = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
-	hostKeyRE   = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/=]{32,128}$`)
+	routeIDRE     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	sshUserRE     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	subdomainRE   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	domainRE      = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
+	hostKeyRE     = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/=]{32,128}$`)
+	hostKeyTypeRE = regexp.MustCompile(`^[a-z0-9._@-]{1,64}$`)
 )
 
 type freeSpaceFunc func(path string) (uint64, error)
@@ -441,6 +442,22 @@ func (s *Store) RevokeGateSessions() error {
 	return s.saveSecretsLocked()
 }
 
+func (s *Store) UpdateWildcard(wc WildcardConfig) (Config, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.cfg.Clone()
+	next.Wildcard = wc.Clone()
+	normalizeConfig(&next)
+	if err := validateConfig(next); err != nil {
+		return Config{}, err
+	}
+	s.cfg = next
+	if err := s.saveConfigLocked(); err != nil {
+		return Config{}, err
+	}
+	return s.cfg.Clone(), nil
+}
+
 func normalizeConfig(cfg *Config) {
 	if cfg.Version <= 0 {
 		cfg.Version = 1
@@ -465,6 +482,45 @@ func normalizeConfig(cfg *Config) {
 	normalizeGate(&cfg.Gate)
 	for i := range cfg.Routes {
 		normalizeRoute(&cfg.Routes[i])
+	}
+	normalizeWildcard(&cfg.Wildcard)
+}
+
+func normalizeWildcard(wc *WildcardConfig) {
+	dom := strings.ToLower(strings.TrimSpace(wc.BaseDomain))
+	dom = strings.TrimPrefix(dom, "*.")
+	dom = strings.Trim(dom, ".")
+	wc.BaseDomain = dom
+	wc.RemoteBind = strings.TrimSpace(wc.RemoteBind)
+	if wc.RemoteBind == "" {
+		wc.RemoteBind = defaultWildcardBind
+	}
+	if wc.RemotePort == 0 {
+		wc.RemotePort = defaultWildcardPort
+	}
+	if wc.Services == nil {
+		wc.Services = []IngressService{}
+	}
+	usedIDs := make([]Route, 0, len(wc.Services))
+	for i := range wc.Services {
+		svc := &wc.Services[i]
+		svc.ID = strings.ToLower(strings.TrimSpace(svc.ID))
+		svc.Name = strings.TrimSpace(svc.Name)
+		svc.PluginID = strings.ToLower(strings.TrimSpace(svc.PluginID))
+		svc.Subdomain = strings.ToLower(strings.TrimSpace(svc.Subdomain))
+		svc.TargetScheme = strings.ToLower(strings.TrimSpace(svc.TargetScheme))
+		if svc.TargetScheme == "" {
+			svc.TargetScheme = "http"
+		}
+		svc.TargetHost = strings.TrimSpace(svc.TargetHost)
+		if svc.ID == "" {
+			seed := svc.Subdomain
+			if seed == "" {
+				seed = svc.PluginID
+			}
+			svc.ID = generateRouteID(svc.Name, seed, usedIDs)
+		}
+		usedIDs = append(usedIDs, Route{ID: svc.ID})
 	}
 }
 
@@ -524,6 +580,9 @@ func validateConfig(cfg Config) error {
 	if cfg.Server.HostKeySHA256 != "" && !hostKeyRE.MatchString(cfg.Server.HostKeySHA256) {
 		return errors.New("SSH HostKey 指纹格式必须为 SHA256:...")
 	}
+	if cfg.Server.HostKeyType != "" && !hostKeyTypeRE.MatchString(cfg.Server.HostKeyType) {
+		return errors.New("SSH HostKey 算法名称格式无效")
+	}
 	if cfg.Server.KeepaliveSec < 10 || cfg.Server.KeepaliveSec > 120 {
 		return errors.New("心跳间隔必须在 10–120 秒之间")
 	}
@@ -554,6 +613,73 @@ func validateConfig(cfg Config) error {
 			return fmt.Errorf("远端端口 %s 与规则 %q 冲突", key, prev)
 		}
 		seenRemote[key] = r.Name
+	}
+	if err := validateWildcard(cfg.Wildcard, seenRemote); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateWildcard(wc WildcardConfig, routeRemote map[string]string) error {
+	if wc.RemoteBind != "127.0.0.1" && wc.RemoteBind != "::1" {
+		return errors.New("泛域名单端口监听仅支持 127.0.0.1 或 ::1（需置于反代或 Cloudflare Tunnel 之后）")
+	}
+	if wc.RemotePort < 1024 || wc.RemotePort > 65535 {
+		return errors.New("泛域名远端端口必须在 1024–65535 之间")
+	}
+	if wc.Enabled && wc.BaseDomain == "" {
+		return errors.New("启用泛域名入口前请填写基础域名（例如 home.example.com）")
+	}
+	if wc.BaseDomain != "" {
+		if net.ParseIP(wc.BaseDomain) != nil || !domainRE.MatchString(wc.BaseDomain) || !strings.Contains(wc.BaseDomain, ".") {
+			return errors.New("泛域名基础域名格式无效（例如 home.example.com，不可为 IP）")
+		}
+		for _, lbl := range strings.Split(wc.BaseDomain, ".") {
+			if !subdomainRE.MatchString(lbl) {
+				return errors.New("泛域名基础域名包含无效标签")
+			}
+		}
+	}
+	if wc.Enabled {
+		key := fmt.Sprintf("%s:%d", wc.RemoteBind, wc.RemotePort)
+		if prev, dup := routeRemote[key]; dup {
+			return fmt.Errorf("泛域名远端端口 %s 与规则 %q 冲突", key, prev)
+		}
+	}
+	if len(wc.Services) > maxIngressServices {
+		return fmt.Errorf("泛域名入口最多支持 %d 个服务", maxIngressServices)
+	}
+	seenIDs := make(map[string]struct{}, len(wc.Services))
+	seenSubs := make(map[string]string, len(wc.Services))
+	for _, svc := range wc.Services {
+		if !routeIDRE.MatchString(svc.ID) {
+			return fmt.Errorf("泛域名服务 ID %q 无效（仅支持小写字母、数字和短横线）", svc.ID)
+		}
+		if _, dup := seenIDs[svc.ID]; dup {
+			return fmt.Errorf("泛域名服务 ID 重复: %s", svc.ID)
+		}
+		seenIDs[svc.ID] = struct{}{}
+		if svc.Name == "" || len(svc.Name) > 64 || strings.ContainsAny(svc.Name, "\r\n") {
+			return errors.New("泛域名服务名称不能为空且不超过 64 字符")
+		}
+		if !subdomainRE.MatchString(svc.Subdomain) {
+			return fmt.Errorf("子域名前缀 %q 无效（仅支持单个小写标签，例如 panel、nas）", svc.Subdomain)
+		}
+		if prev, dup := seenSubs[svc.Subdomain]; dup {
+			return fmt.Errorf("子域名 %q 与服务 %q 冲突", svc.Subdomain, prev)
+		}
+		seenSubs[svc.Subdomain] = svc.Name
+		if svc.TargetScheme != "http" && svc.TargetScheme != "https" {
+			return errors.New("泛域名服务协议仅支持 http 或 https")
+		}
+		if svc.TargetHost != lanIPSentinel {
+			if err := validateHostInput(svc.TargetHost); err != nil {
+				return fmt.Errorf("泛域名服务 %q 目标地址无效: %w", svc.Name, err)
+			}
+		}
+		if svc.TargetPort < 1 || svc.TargetPort > 65535 {
+			return fmt.Errorf("泛域名服务 %q 目标端口必须在 1–65535 之间", svc.Name)
+		}
 	}
 	return nil
 }

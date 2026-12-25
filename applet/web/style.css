@@ -1,4 +1,8 @@
 /* ZTEPlus SSH Tunnel plugin styles — uses host theme CSS vars exclusively (zero external URLs). */
+[hidden] {
+  display: none !important;
+}
+
 .st-root {
   gap: 14px;
 }
@@ -76,9 +80,62 @@
   gap: 12px;
 }
 
-.st-fp-box,
-.st-key-box {
+/* 3-Step Guided Wizard */
+.st-step {
   gap: 10px;
+}
+
+.st-step-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.st-step-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.st-step-num {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--accent, #1663ed);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+}
+
+.st-advanced {
+  border-top: 1px dashed var(--line, #e7e9ee);
+  padding-top: 8px;
+}
+
+.st-advanced summary {
+  font-size: 12.5px;
+  color: var(--soft, #41444f);
+  cursor: pointer;
+  user-select: none;
+}
+
+.st-diag {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12.5px;
+}
+
+.st-diag-detail {
+  margin-top: 4px;
+  font-size: 11.5px;
+  opacity: 0.85;
 }
 
 .st-pre-compact {
@@ -198,6 +255,112 @@
   border-radius: 8px;
 }
 
+/* Wildcard Single-Port Ingress */
+.st-wc-top {
+  display: grid;
+  grid-template-columns: auto minmax(180px, 1.4fr) minmax(130px, 0.9fr) minmax(110px, 0.7fr);
+  gap: 12px;
+  align-items: end;
+}
+
+.st-wc-toggle {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--inset, #f0f1f4);
+  border: 1px solid var(--line, #e7e9ee);
+  white-space: nowrap;
+}
+
+.st-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.st-plugin-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: var(--panel, #fff);
+  border: 1px solid var(--line, #e7e9ee);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.st-plugin-chip.disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.st-plugin-chip small {
+  color: var(--soft, #41444f);
+  font-size: 11px;
+}
+
+.st-wc-item {
+  background: var(--inset, #f0f1f4);
+  border: 1px solid var(--line, #e7e9ee);
+  border-radius: 12px;
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.st-wc-fields {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.1fr) minmax(110px, 0.9fr) 82px minmax(120px, 1fr) 86px;
+  gap: 8px;
+  align-items: end;
+}
+
+.st-wc-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--soft, #41444f);
+}
+
+.st-wc-fields input,
+.st-wc-fields select {
+  font-size: 12.5px;
+  padding: 6px 8px;
+}
+
+.st-wc-flags {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--soft, #41444f);
+}
+
+.st-wc-flags label.row {
+  gap: 5px;
+  cursor: pointer;
+}
+
+.st-wc-link {
+  color: var(--accent, #1663ed);
+  text-decoration: none;
+  font-size: 12.5px;
+  word-break: break-all;
+}
+
+.st-wc-link:hover {
+  text-decoration: underline;
+}
+
+.st-inline-select {
+  max-width: 240px;
+  font-size: 12.5px;
+  padding: 5px 9px;
+}
+
 .st-tabs {
   max-width: 100%;
 }
@@ -230,7 +393,11 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .st-grid-3,
-  .st-grid-4 {
+  .st-grid-4,
+  .st-wc-top {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .st-wc-fields {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
@@ -238,7 +405,9 @@
 @media (max-width: 560px) {
   .st-grid-2,
   .st-grid-3,
-  .st-grid-4 {
+  .st-grid-4,
+  .st-wc-top,
+  .st-wc-fields {
     grid-template-columns: 1fr;
   }
 }

@@ -40,7 +40,7 @@ REPO_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,38}/[a-zA-Z0-9][a-zA-Z0-9_.-
 CAP_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$")
 DUR_PART_RE = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)")
 LAN_PORT_RE = re.compile(r"^([1-9][0-9]{0,4})/(tcp|udp)$")
-HOST_API_SCOPES = frozenset({"notify", "devices:read", "network:read", "events:sub", "summary:write"})
+HOST_API_SCOPES = frozenset({"notify", "devices:read", "network:read", "events:sub", "summary:write", "plugins:read"})
 STORAGE_MODES = frozenset({"", "any", "usb_preferred", "usb_required"})
 ARCH_MAP = {
     "arm64": "arm64",

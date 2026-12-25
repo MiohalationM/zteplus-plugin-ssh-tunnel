@@ -1,8 +1,10 @@
 package applet
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"net/http"
 	"strings"
@@ -38,10 +40,13 @@ func (s *AdminServer) Handler() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/devices", s.handleDevices)
+	mux.HandleFunc("GET /api/plugins", s.handlePlugins)
 	mux.HandleFunc("GET /api/guides", s.handleGuides)
 
 	mux.HandleFunc("PUT /api/server", s.handleUpdateServer)
 	mux.HandleFunc("POST /api/server/probe", s.handleProbeServer)
+	mux.HandleFunc("POST /api/server/test", s.handleTestServer)
+	mux.HandleFunc("PUT /api/ingress", s.handleUpdateIngress)
 	mux.HandleFunc("POST /api/key/rotate", s.handleRotateKey)
 	mux.HandleFunc("POST /api/reconnect", s.handleReconnect)
 
@@ -113,6 +118,24 @@ func (s *AdminServer) handleDevices(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *AdminServer) handlePlugins(w http.ResponseWriter, r *http.Request) {
+	plugins, supported, err := s.hostAPI.FetchPlugins(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        false,
+			"supported": false,
+			"plugins":   []HostPlugin{},
+			"error":     err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"supported": supported,
+		"plugins":   plugins,
+	})
+}
+
 func (s *AdminServer) handleGuides(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.store.Config()
 	pub := ""
@@ -161,6 +184,45 @@ func (s *AdminServer) handleProbeServer(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *AdminServer) handleTestServer(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Server *ServerConfig `json:"server"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(http.MaxBytesReader(w, r.Body, 64<<10), 64<<10))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "请求体读取失败: "+err.Error())
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeErr(w, http.StatusBadRequest, "请求 JSON 无效: "+err.Error())
+				return
+			}
+		}
+	}
+	srv := s.store.Config().Server
+	if req.Server != nil {
+		srv = *req.Server
+	}
+	res := s.tunnel.TestConnection(r.Context(), srv)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *AdminServer) handleUpdateIngress(w http.ResponseWriter, r *http.Request) {
+	var wc WildcardConfig
+	if !decodeJSONBody(w, r, &wc) {
+		return
+	}
+	if _, err := s.store.UpdateWildcard(wc); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.tunnel.TriggerReconcile()
+	s.summary.trigger()
+	writeJSON(w, http.StatusOK, s.tunnel.Snapshot(s.hostAPI.Enabled()))
 }
 
 func (s *AdminServer) handleRotateKey(w http.ResponseWriter, _ *http.Request) {

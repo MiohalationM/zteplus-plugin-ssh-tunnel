@@ -59,58 +59,52 @@
 
     <div id="notice" class="hint" role="status" aria-live="polite" hidden></div>
 
-    <!-- VPS 服务器与 SSH 密钥设置卡 -->
+    <!-- 三步引导式 VPS 与 SSH 密钥向导 -->
     <section id="server-card" class="card" hidden>
       <div class="card-head">
         <div>
-          <h2>VPS 服务器与 SSH 密钥</h2>
-          <p class="muted">仅需任意一台带 OpenSSH 的 Linux VPS，支持无 Shell 权限受限账号（nologin + permitlisten）。</p>
+          <h2>三步快速连接 VPS</h2>
+          <p class="muted">按顺序完成下面 3 步即可连通；连通后本卡片会自动收起，随时可点击右上角「VPS 与密钥」重新展开。</p>
         </div>
         <button id="btn-close-server" class="btn ghost" type="button">收起</button>
       </div>
 
       <form id="server-form" class="stack st-form" novalidate>
-        <div class="st-grid-3">
-          <label for="srv-host">
-            <span>VPS 地址（IP 或域名）</span>
-            <input id="srv-host" type="text" placeholder="例如 vps.example.com 或 1.2.3.4" autocomplete="off" spellcheck="false" required>
-          </label>
-          <label for="srv-port">
-            <span>SSH 端口</span>
-            <input id="srv-port" type="number" min="1" max="65535" value="22" required>
-          </label>
-          <label for="srv-user">
-            <span>SSH 用户名（推荐专用受限账号）</span>
-            <input id="srv-user" type="text" value="zte-tunnel" autocomplete="off" spellcheck="false" required>
-          </label>
-        </div>
-
-        <div class="st-grid-3">
-          <label for="srv-domain">
-            <span>你的主域名（可选，用于配置向导）</span>
-            <input id="srv-domain" type="text" placeholder="例如 home.example.com" autocomplete="off" spellcheck="false">
-          </label>
-          <label for="srv-keepalive">
-            <span>心跳间隔（秒）</span>
-            <input id="srv-keepalive" type="number" min="10" max="120" value="20" required>
-          </label>
-          <label for="srv-miss">
-            <span>最大心跳超时次数</span>
-            <input id="srv-miss" type="number" min="2" max="10" value="3" required>
-          </label>
-        </div>
-
-        <div class="inset stack st-fp-box">
-          <div class="row between wrap">
-            <div>
-              <h3>服务器 SSH HostKey 指纹锁定（防中间人攻击）</h3>
-              <p class="muted">启用前必须先探测并锁定服务器公钥指纹，之后每次重连严格校验。</p>
+        <!-- 第 1 步 -->
+        <div class="inset stack st-step">
+          <div class="st-step-head">
+            <div class="st-step-title">
+              <span class="st-step-num">1</span>
+              <div>
+                <h3>第 1 步 · 连接 VPS</h3>
+                <p class="muted">填写 VPS 地址、SSH 端口、用户名与主域名（可选），再点击右侧探测并锁定服务器指纹。</p>
+              </div>
             </div>
             <button id="btn-probe-hostkey" class="btn" type="button">探测并锁定指纹</button>
           </div>
+
+          <div class="st-grid-4">
+            <label for="srv-host">
+              <span>VPS 地址（IP 或域名）</span>
+              <input id="srv-host" type="text" placeholder="vps.example.com 或 1.2.3.4" autocomplete="off" spellcheck="false" required>
+            </label>
+            <label for="srv-port">
+              <span>SSH 端口</span>
+              <input id="srv-port" type="number" min="1" max="65535" value="22" required>
+            </label>
+            <label for="srv-user">
+              <span>SSH 用户名</span>
+              <input id="srv-user" type="text" value="zte-tunnel" autocomplete="off" spellcheck="false" required>
+            </label>
+            <label for="srv-domain">
+              <span>主域名（可选）</span>
+              <input id="srv-domain" type="text" placeholder="home.example.com" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+
           <div class="st-grid-2">
             <label for="srv-fingerprint">
-              <span>HostKey SHA256 指纹</span>
+              <span>HostKey SHA256 指纹（优先 ED25519）</span>
               <input id="srv-fingerprint" class="mono" type="text" placeholder="SHA256:..." autocomplete="off" spellcheck="false">
             </label>
             <label for="srv-keytype">
@@ -118,16 +112,35 @@
               <input id="srv-keytype" class="mono" type="text" placeholder="点击探测自动获取" readonly>
             </label>
           </div>
+
+          <details class="st-advanced">
+            <summary>高级心跳参数（保持默认即可）</summary>
+            <div class="st-grid-2 st-mt">
+              <label for="srv-keepalive">
+                <span>心跳间隔（秒，10–120）</span>
+                <input id="srv-keepalive" type="number" min="10" max="120" value="20" required>
+              </label>
+              <label for="srv-miss">
+                <span>最大心跳超时次数（2–10）</span>
+                <input id="srv-miss" type="number" min="2" max="10" value="3" required>
+              </label>
+            </div>
+          </details>
         </div>
 
-        <div class="inset stack st-key-box">
-          <div class="row between wrap">
-            <div>
-              <h3>路由器专属 Ed25519 公钥（已生成最小权限限制）</h3>
-              <p class="muted">复制到 VPS 的 <code>/home/&lt;用户&gt;/.ssh/authorized_keys</code>，或使用下方「VPS 账号加固」一键脚本。</p>
+        <!-- 第 2 步 -->
+        <div class="inset stack st-step">
+          <div class="st-step-head">
+            <div class="st-step-title">
+              <span class="st-step-num">2</span>
+              <div>
+                <h3>第 2 步 · 写入 VPS 授权</h3>
+                <p class="muted">已自动包含当前全部转发端口与泛域名单端口；复制到 VPS 执行一次即可授予最小权限。</p>
+              </div>
             </div>
             <div class="row wrap">
               <button id="btn-copy-authline" class="btn" type="button">复制受限授权行</button>
+              <button id="btn-copy-vps-script" class="btn" type="button">复制一键加固脚本</button>
               <button id="btn-copy-pubkey" class="btn ghost" type="button">仅复制公钥</button>
               <button id="btn-rotate-key" class="btn ghost" type="button">轮换密钥</button>
             </div>
@@ -135,11 +148,24 @@
           <pre id="auth-line-pre" class="mono st-pre-compact"></pre>
         </div>
 
-        <div class="row between wrap">
-          <span class="muted">私钥以 0600 权限保存在路由器插件数据目录，不随明文备份导出。</span>
-          <div class="row">
-            <button id="btn-save-server" class="btn primary" type="submit">保存 VPS 设置</button>
+        <!-- 第 3 步 -->
+        <div class="inset stack st-step">
+          <div class="st-step-head">
+            <div class="st-step-title">
+              <span class="st-step-num">3</span>
+              <div>
+                <h3>第 3 步 · 保存并一键连通</h3>
+                <p class="muted">先点「测试连接」秒查指纹、授权与端口放行情况，或直接点「保存并连接」立即启用隧道。</p>
+              </div>
+            </div>
+            <div class="row wrap">
+              <button id="btn-test-server" class="btn" type="button">测试连接</button>
+              <button id="btn-save-only" class="btn ghost" type="button">仅保存</button>
+              <button id="btn-save-connect" class="btn primary" type="submit">保存并连接</button>
+            </div>
           </div>
+          <div id="test-result" class="hint st-diag" role="status" aria-live="polite" hidden></div>
+          <span class="muted">私钥以 0600 权限保存在路由器插件数据目录，不随明文备份导出。</span>
         </div>
       </form>
     </section>
@@ -274,6 +300,72 @@
 
       <div id="routes-empty" class="empty" hidden>暂无穿透规则，请点击上方快捷预设或「+ 添加规则」。</div>
       <div id="routes-list" class="stack st-routes"></div>
+    </section>
+
+    <!-- 全屋插件泛域名入口（单端口复用） -->
+    <section id="wildcard-card" class="card">
+      <div class="card-head st-head">
+        <div>
+          <div class="row wrap st-title-row">
+            <h2>全屋插件泛域名入口</h2>
+            <span id="wc-badge" class="badge muted">未启用</span>
+          </div>
+          <p class="muted">只需在 VPS 映射 1 个回环端口，按子域名自动分流到勾选的插件或内网服务；未勾选的子域名一律返回 404。</p>
+        </div>
+        <button id="btn-refresh-plugins" class="btn ghost" type="button">刷新已装插件</button>
+      </div>
+
+      <form id="wc-form" class="stack st-form" novalidate>
+        <div class="st-wc-top">
+          <label class="row st-wc-toggle" for="wc-enabled">
+            <input id="wc-enabled" class="toggle" type="checkbox">
+            <span>启用单端口泛域名</span>
+          </label>
+          <label for="wc-domain">
+            <span>基础域名（例如 home.example.com）</span>
+            <input id="wc-domain" class="mono" type="text" placeholder="home.example.com" autocomplete="off" spellcheck="false">
+          </label>
+          <label for="wc-bind">
+            <span>VPS 监听地址</span>
+            <select id="wc-bind">
+              <option value="127.0.0.1">127.0.0.1（推荐）</option>
+              <option value="::1">::1（IPv6 回环）</option>
+            </select>
+          </label>
+          <label for="wc-port">
+            <span>单端口</span>
+            <input id="wc-port" class="mono" type="number" min="1024" max="65535" value="19443">
+          </label>
+        </div>
+
+        <div id="wc-error-hint" class="hint red" hidden></div>
+
+        <div class="inset stack st-step">
+          <div class="row between wrap">
+            <div>
+              <h3>快速勾选要开放的插件与设备</h3>
+              <p id="wc-plugins-desc" class="muted">正在从宿主读取已安装插件…</p>
+            </div>
+            <div class="row wrap">
+              <button id="btn-wc-add-panel" class="btn st-btn-sm" type="button">+ ZTEPlus 面板</button>
+              <button id="btn-wc-add-stock" class="btn st-btn-sm" type="button">+ 原厂后台</button>
+              <select id="wc-device-pick" class="st-inline-select" aria-label="从局域网设备添加">
+                <option value="">+ 从局域网设备添加…</option>
+              </select>
+              <button id="btn-wc-add-custom" class="btn st-btn-sm" type="button">+ 自定义服务</button>
+            </div>
+          </div>
+          <div id="wc-plugins-bar" class="st-chip-grid"></div>
+        </div>
+
+        <div id="wc-services-empty" class="empty">暂未添加泛域名服务。勾选上方已安装插件，或点击「+ ZTEPlus 面板」等快捷按钮添加。</div>
+        <div id="wc-services-list" class="stack st-routes"></div>
+
+        <div class="row between wrap">
+          <span class="muted">保存后将热更新隧道，并同步更新下方配置向导中的 <code>*.域名</code> 与 <code>authorized_keys</code> 授权行。</span>
+          <button id="btn-wc-save" class="btn primary" type="submit">保存并应用泛域名入口</button>
+        </div>
+      </form>
     </section>
 
     <!-- 多平台配置向导与安全门禁 -->

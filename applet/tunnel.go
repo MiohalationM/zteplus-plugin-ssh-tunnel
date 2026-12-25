@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -22,6 +23,14 @@ type activeRouteHandle struct {
 	cancel context.CancelFunc
 	ln     net.Listener
 	srv    *http.Server
+}
+
+type activeWildcardHandle struct {
+	spec       WildcardConfig
+	remoteAddr string
+	cancel     context.CancelFunc
+	ln         net.Listener
+	srv        *http.Server
 }
 
 type routeRuntimeState struct {
@@ -46,32 +55,39 @@ type TunnelManager struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu             sync.Mutex
-	state          string
-	connected      bool
-	connectedAt    time.Time
-	latencyMs      int64
-	reconnectCount int64
-	lastErr        string
-	client         *ssh.Client
-	active         map[string]*activeRouteHandle
-	stats          map[string]*routeRuntimeState
-	wasConnected   bool
+	mu                  sync.Mutex
+	state               string
+	connected           bool
+	connectedAt         time.Time
+	latencyMs           int64
+	reconnectCount      int64
+	lastErr             string
+	client              *ssh.Client
+	active              map[string]*activeRouteHandle
+	stats               map[string]*routeRuntimeState
+	wildcardHandle      *activeWildcardHandle
+	wildcardListening   bool
+	wildcardLastErr     string
+	wildcardActiveConns atomic.Int64
+	wildcardReqs        atomic.Int64
+	wildcardStats       map[string]*routeCounters
+	wasConnected        bool
 }
 
 func newTunnelManager(store *Store, gate *GateManager, notifier *hostNotifier, onChange func()) *TunnelManager {
 	return &TunnelManager{
-		store:       store,
-		gate:        gate,
-		notifier:    notifier,
-		onChange:    onChange,
-		now:         time.Now,
-		wakeCh:      make(chan struct{}, 1),
-		reconnectCh: make(chan struct{}, 1),
-		reconcileCh: make(chan struct{}, 1),
-		state:       "disabled",
-		active:      make(map[string]*activeRouteHandle),
-		stats:       make(map[string]*routeRuntimeState),
+		store:         store,
+		gate:          gate,
+		notifier:      notifier,
+		onChange:      onChange,
+		now:           time.Now,
+		wakeCh:        make(chan struct{}, 1),
+		reconnectCh:   make(chan struct{}, 1),
+		reconcileCh:   make(chan struct{}, 1),
+		state:         "disabled",
+		active:        make(map[string]*activeRouteHandle),
+		stats:         make(map[string]*routeRuntimeState),
+		wildcardStats: make(map[string]*routeCounters),
 	}
 }
 
@@ -297,8 +313,9 @@ func (m *TunnelManager) dialSSH(ctx context.Context, srv ServerConfig, signer ss
 
 	wantFP := strings.TrimSpace(srv.HostKeySHA256)
 	sshCfg := &ssh.ClientConfig{
-		User: srv.User,
-		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		User:              srv.User,
+		Auth:              []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyAlgorithms: preferredHostKeyAlgorithms(srv.HostKeyType),
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			got := ssh.FingerprintSHA256(key)
 			if subtle.ConstantTimeCompare([]byte(got), []byte(wantFP)) != 1 {
@@ -407,6 +424,7 @@ func serverConfigChanged(a, b ServerConfig) bool {
 		a.Port != b.Port ||
 		a.User != b.User ||
 		a.HostKeySHA256 != b.HostKeySHA256 ||
+		a.HostKeyType != b.HostKeyType ||
 		a.KeepaliveSec != b.KeepaliveSec ||
 		a.KeepaliveMaxMiss != b.KeepaliveMaxMiss
 }
@@ -531,6 +549,111 @@ func (m *TunnelManager) reconcileRoutes(ctx context.Context, client *ssh.Client)
 		log.Printf("ssh-tunnel: route %q (%s) forwarding remote %s -> %s:%d",
 			r.ID, r.Mode, remoteAddr, resolveRouteTargetHost(r, m.store.LANIP()), r.TargetPort)
 	}
+
+	m.reconcileWildcard(ctx, client, cfg.Wildcard)
+}
+
+func (m *TunnelManager) wildcardCounters(id string) *routeCounters {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.wildcardStats[id]
+	if !ok {
+		c = &routeCounters{}
+		m.wildcardStats[id] = c
+	}
+	return c
+}
+
+func (m *TunnelManager) reconcileWildcard(ctx context.Context, client *ssh.Client, wc WildcardConfig) {
+	want := wildcardActive(wc)
+
+	var toStop *activeWildcardHandle
+	m.mu.Lock()
+	validIDs := make(map[string]struct{}, len(wc.Services))
+	for _, svc := range wc.Services {
+		validIDs[svc.ID] = struct{}{}
+	}
+	for id := range m.wildcardStats {
+		if _, ok := validIDs[id]; !ok {
+			delete(m.wildcardStats, id)
+		}
+	}
+	if m.wildcardHandle != nil && (!want || !wildcardSpecEqual(m.wildcardHandle.spec, wc)) {
+		toStop = m.wildcardHandle
+		m.wildcardHandle = nil
+		m.wildcardListening = false
+		m.wildcardLastErr = ""
+	}
+	if !want {
+		m.wildcardListening = false
+		m.wildcardLastErr = ""
+	}
+	already := m.wildcardHandle != nil
+	m.mu.Unlock()
+
+	stopWildcardHandle(toStop)
+
+	if !want || already {
+		return
+	}
+
+	remoteAddr := net.JoinHostPort(wc.RemoteBind, strconv.Itoa(wc.RemotePort))
+	ln, err := client.Listen("tcp", remoteAddr)
+	if err != nil {
+		log.Printf("ssh-tunnel: wildcard ingress listen %s failed: %v", remoteAddr, err)
+		m.mu.Lock()
+		m.wildcardListening = false
+		m.wildcardLastErr = fmt.Sprintf("泛域名单端口 %s 监听失败: %v（请检查 VPS authorized_keys permitlisten 与端口占用）", remoteAddr, err)
+		m.mu.Unlock()
+		return
+	}
+
+	wcCopy := wc.Clone()
+	wCtx, wCancel := context.WithCancel(ctx)
+	handler := buildWildcardHTTPHandler(wcCopy, m.store, m.gate, m.wildcardCounters, &m.wildcardReqs)
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	handle := &activeWildcardHandle{
+		spec:       wcCopy,
+		remoteAddr: remoteAddr,
+		cancel:     wCancel,
+		ln:         ln,
+		srv:        srv,
+	}
+	trackedLn := &countingListener{Listener: ln, active: &m.wildcardActiveConns}
+	go func() {
+		if err := srv.Serve(trackedLn); err != nil && !errors.Is(err, http.ErrServerClosed) && wCtx.Err() == nil {
+			log.Printf("ssh-tunnel: wildcard ingress stopped: %v", err)
+		}
+	}()
+
+	m.mu.Lock()
+	m.wildcardHandle = handle
+	m.wildcardListening = true
+	m.wildcardLastErr = ""
+	m.mu.Unlock()
+	log.Printf("ssh-tunnel: wildcard ingress *.%s forwarding remote %s (%d services)",
+		wcCopy.BaseDomain, remoteAddr, countEnabledIngress(wcCopy.Services))
+}
+
+func stopWildcardHandle(h *activeWildcardHandle) {
+	if h == nil {
+		return
+	}
+	if h.cancel != nil {
+		h.cancel()
+	}
+	if h.srv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = h.srv.Shutdown(shutCtx)
+		cancel()
+	}
+	if h.ln != nil {
+		_ = h.ln.Close()
+	}
 }
 
 func stopRouteHandle(h *activeRouteHandle) {
@@ -565,11 +688,15 @@ func (m *TunnelManager) closeCurrentClient() {
 	for _, st := range m.stats {
 		st.listening = false
 	}
+	wcHandle := m.wildcardHandle
+	m.wildcardHandle = nil
+	m.wildcardListening = false
 	m.mu.Unlock()
 
 	for _, h := range handles {
 		stopRouteHandle(h)
 	}
+	stopWildcardHandle(wcHandle)
 	if client != nil {
 		_ = client.Close()
 	}
@@ -621,7 +748,7 @@ func (m *TunnelManager) Snapshot(hostAPIAvail bool) StatusResponse {
 		LastError:      m.lastErr,
 		LANIP:          lanIP,
 		PublicKey:      pubKey,
-		AuthorizedLine: buildAuthorizedKeysLine(pubKey, cfg.Routes),
+		AuthorizedLine: buildAuthorizedKeysLineWithWildcard(pubKey, cfg.Routes, cfg.Wildcard),
 		Server:         cfg.Server,
 		Gate: GatePublicStatus{
 			GateSettings:       cfg.Gate,
@@ -674,10 +801,283 @@ func (m *TunnelManager) Snapshot(hostAPIAvail bool) StatusResponse {
 		resp.TotalTxBytes += rs.TxBytes
 		routes = append(routes, rs)
 	}
+
+	wc := cfg.Wildcard
+	wcStatus := WildcardStatus{
+		Enabled:       wc.Enabled,
+		BaseDomain:    wc.BaseDomain,
+		RemoteBind:    wc.RemoteBind,
+		RemotePort:    wc.RemotePort,
+		Listening:     m.wildcardListening,
+		TotalRequests: m.wildcardReqs.Load(),
+		LastError:     m.wildcardLastErr,
+		Services:      make([]IngressServiceStatus, 0, len(wc.Services)),
+	}
+	for _, svc := range wc.Services {
+		scheme := svc.TargetScheme
+		if scheme == "" {
+			scheme = "http"
+		}
+		ss := IngressServiceStatus{
+			IngressService: svc,
+			ResolvedTarget: scheme + "://" + net.JoinHostPort(resolveRouteTargetHost(serviceToRoute(svc), lanIP), strconv.Itoa(svc.TargetPort)),
+		}
+		if wc.BaseDomain != "" && svc.Subdomain != "" {
+			ss.FQDN = svc.Subdomain + "." + wc.BaseDomain
+		}
+		if c, ok := m.wildcardStats[svc.ID]; ok {
+			ss.TotalRequests = c.totalRequests.Load()
+			ss.RxBytes = c.rxBytes.Load()
+			ss.TxBytes = c.txBytes.Load()
+		}
+		if svc.Enabled {
+			wcStatus.ActiveCount++
+		}
+		resp.TotalRxBytes += ss.RxBytes
+		resp.TotalTxBytes += ss.TxBytes
+		wcStatus.Services = append(wcStatus.Services, ss)
+	}
+	resp.TotalConns += m.wildcardActiveConns.Load()
 	m.mu.Unlock()
 
 	resp.Routes = routes
+	resp.Wildcard = wcStatus
 	return resp
+}
+
+func (m *TunnelManager) isRemoteSpecListening(spec string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.connected {
+		return false
+	}
+	for _, h := range m.active {
+		if net.JoinHostPort(h.route.RemoteBind, strconv.Itoa(h.route.RemotePort)) == spec {
+			return true
+		}
+	}
+	if m.wildcardHandle != nil && m.wildcardListening && m.wildcardHandle.remoteAddr == spec {
+		return true
+	}
+	return false
+}
+
+// TestConnection performs an immediate non-mutating SSH diagnostic check distinguishing
+// invalid config, unreachable host/port, host key mismatch, public key rejection,
+// PermitListen denial, and successful handshake with RTT latency.
+func (m *TunnelManager) TestConnection(ctx context.Context, srv ServerConfig) ConnectionTestResult {
+	cfg := m.store.Config()
+	if strings.TrimSpace(srv.Host) == "" {
+		return ConnectionTestResult{
+			OK:      false,
+			Code:    "invalid_config",
+			Message: "请先填写 VPS 地址（IP 或域名）",
+		}
+	}
+	if srv.Port == 0 {
+		srv.Port = 22
+	}
+	if strings.TrimSpace(srv.User) == "" {
+		srv.User = "zte-tunnel"
+	}
+	if err := validateHostInput(srv.Host); err != nil {
+		return ConnectionTestResult{
+			OK:      false,
+			Code:    "invalid_config",
+			Message: "VPS 地址无效：" + err.Error(),
+		}
+	}
+	if srv.Port < 1 || srv.Port > 65535 {
+		return ConnectionTestResult{
+			OK:      false,
+			Code:    "invalid_config",
+			Message: "SSH 端口必须在 1–65535 之间",
+		}
+	}
+	if !sshUserRE.MatchString(srv.User) {
+		return ConnectionTestResult{
+			OK:      false,
+			Code:    "invalid_config",
+			Message: "SSH 用户名格式无效",
+		}
+	}
+	wantFP := strings.TrimSpace(srv.HostKeySHA256)
+	if wantFP == "" || !hostKeyRE.MatchString(wantFP) {
+		return ConnectionTestResult{
+			OK:      false,
+			Code:    "invalid_config",
+			Message: "请先点击「探测并锁定指纹」获取有效的 SHA256 指纹",
+		}
+	}
+	if srv.HostKeyType != "" && !hostKeyTypeRE.MatchString(srv.HostKeyType) {
+		return ConnectionTestResult{
+			OK:      false,
+			Code:    "invalid_config",
+			Message: "SSH HostKey 算法名称格式无效",
+		}
+	}
+
+	kp := m.store.KeyPair()
+	if kp == nil || kp.Signer == nil {
+		return ConnectionTestResult{
+			OK:      false,
+			Code:    "invalid_config",
+			Message: "本地 SSH 私钥不可用，请尝试轮换密钥",
+		}
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	addr := net.JoinHostPort(srv.Host, strconv.Itoa(srv.Port))
+	start := time.Now()
+	rawConn, err := dialTCPWithLoopbackDNSFallback(dialCtx, addr)
+	if err != nil {
+		return ConnectionTestResult{
+			OK:      false,
+			Code:    "unreachable",
+			Message: fmt.Sprintf("VPS 地址或端口不可达（%s），请检查域名解析、SSH 端口与防火墙", addr),
+			Detail:  err.Error(),
+		}
+	}
+	if dl, ok := dialCtx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	}
+
+	var (
+		gotFP    string
+		gotType  string
+		mismatch bool
+	)
+	errMismatch := errors.New("hostkey mismatch")
+	sshCfg := &ssh.ClientConfig{
+		User:              srv.User,
+		Auth:              []ssh.AuthMethod{ssh.PublicKeys(kp.Signer)},
+		HostKeyAlgorithms: preferredHostKeyAlgorithms(srv.HostKeyType),
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			gotFP = ssh.FingerprintSHA256(key)
+			gotType = key.Type()
+			if subtle.ConstantTimeCompare([]byte(gotFP), []byte(wantFP)) != 1 {
+				mismatch = true
+				return errMismatch
+			}
+			return nil
+		},
+		Timeout: 10 * time.Second,
+	}
+
+	conn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
+	if err != nil {
+		_ = rawConn.Close()
+		if mismatch {
+			return ConnectionTestResult{
+				OK:            false,
+				Code:          "hostkey_mismatch",
+				Message:       fmt.Sprintf("服务器 SSH 指纹不匹配（期望 %s，实际 %s · %s），请点击「探测并锁定指纹」重新锁定", wantFP, gotFP, gotType),
+				Detail:        err.Error(),
+				HostKeyType:   gotType,
+				HostKeySHA256: gotFP,
+			}
+		}
+		errLower := strings.ToLower(err.Error())
+		if strings.Contains(errLower, "unable to authenticate") || strings.Contains(errLower, "no supported methods remain") {
+			return ConnectionTestResult{
+				OK:            false,
+				Code:          "auth_rejected",
+				Message:       fmt.Sprintf("VPS 拒绝了路由器公钥，请将受限 authorized_keys 行写入 /home/%s/.ssh/authorized_keys 并确认权限为 600", srv.User),
+				Detail:        err.Error(),
+				HostKeyType:   gotType,
+				HostKeySHA256: gotFP,
+			}
+		}
+		return ConnectionTestResult{
+			OK:            false,
+			Code:          "handshake_failed",
+			Message:       "SSH 握手失败：" + err.Error(),
+			Detail:        err.Error(),
+			HostKeyType:   gotType,
+			HostKeySHA256: gotFP,
+		}
+	}
+
+	client := ssh.NewClient(conn, chans, reqs)
+	defer client.Close()
+	rttMs := time.Since(start).Milliseconds()
+
+	// Collect active remote listen specs to probe PermitListen authorization.
+	seen := map[string]struct{}{}
+	var specs []string
+	addSpec := func(bind string, port int) {
+		if port < 1024 || port > 65535 {
+			return
+		}
+		if bind == "" {
+			bind = "127.0.0.1"
+		}
+		spec := net.JoinHostPort(bind, strconv.Itoa(port))
+		if _, ok := seen[spec]; ok {
+			return
+		}
+		seen[spec] = struct{}{}
+		specs = append(specs, spec)
+	}
+	for _, r := range cfg.Routes {
+		if r.Enabled {
+			addSpec(r.RemoteBind, r.RemotePort)
+		}
+	}
+	if wildcardActive(cfg.Wildcard) {
+		addSpec(cfg.Wildcard.RemoteBind, cfg.Wildcard.RemotePort)
+	}
+
+	var rejected []string
+	var details []string
+	var tested []string
+	for _, spec := range specs {
+		if m.isRemoteSpecListening(spec) {
+			tested = append(tested, spec)
+			continue
+		}
+		ln, lerr := client.Listen("tcp", spec)
+		if lerr != nil {
+			rejected = append(rejected, spec)
+			details = append(details, fmt.Sprintf("%s: %v", spec, lerr))
+			continue
+		}
+		_ = ln.Close()
+		tested = append(tested, spec)
+	}
+
+	if len(rejected) > 0 {
+		return ConnectionTestResult{
+			OK:            false,
+			Code:          "permitlisten_denied",
+			Message:       fmt.Sprintf("SSH 已连通（延迟 %dms），但 VPS 拒绝监听端口 %s，请同步更新 authorized_keys 中的 permitlisten 并检查端口是否被占用", rttMs, strings.Join(rejected, "、")),
+			Detail:        strings.Join(details, "; "),
+			LatencyMs:     rttMs,
+			HostKeyType:   gotType,
+			HostKeySHA256: gotFP,
+			TestedPorts:   tested,
+			RejectedPorts: rejected,
+		}
+	}
+
+	msg := fmt.Sprintf("连接测试通过（%s · 延迟 %dms）", gotType, rttMs)
+	if len(tested) > 0 {
+		msg = fmt.Sprintf("连接与 %d 个映射端口全部通过（%s · 延迟 %dms）", len(tested), gotType, rttMs)
+	}
+	return ConnectionTestResult{
+		OK:            true,
+		Code:          "ok",
+		Message:       msg,
+		LatencyMs:     rttMs,
+		HostKeyType:   gotType,
+		HostKeySHA256: gotFP,
+		TestedPorts:   tested,
+	}
 }
 
 const (

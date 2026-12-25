@@ -78,29 +78,81 @@ func formatAuthorizedPublicKey(pub ssh.PublicKey) string {
 	return line + " " + keyComment
 }
 
+// defaultHostKeyAlgorithms matches OpenSSH's ED25519-first negotiation order
+// rather than Go x/crypto/ssh's default ECDSA-first order.
+var defaultHostKeyAlgorithms = []string{
+	ssh.KeyAlgoED25519,
+	ssh.KeyAlgoECDSA256,
+	ssh.KeyAlgoECDSA384,
+	ssh.KeyAlgoECDSA521,
+	ssh.KeyAlgoRSASHA512,
+	ssh.KeyAlgoRSASHA256,
+}
+
+func preferredHostKeyAlgorithms(keyType string) []string {
+	kt := strings.TrimSpace(keyType)
+	var front []string
+	switch kt {
+	case ssh.KeyAlgoRSA:
+		// OpenSSH reports captured RSA host keys as "ssh-rsa" even when
+		// negotiated via rsa-sha2-512 / rsa-sha2-256.
+		front = []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}
+	case "":
+		front = nil
+	default:
+		front = []string{kt}
+	}
+
+	out := make([]string, 0, len(defaultHostKeyAlgorithms)+len(front))
+	seen := make(map[string]struct{}, len(defaultHostKeyAlgorithms)+len(front))
+	for _, alg := range front {
+		if _, dup := seen[alg]; !dup {
+			seen[alg] = struct{}{}
+			out = append(out, alg)
+		}
+	}
+	for _, alg := range defaultHostKeyAlgorithms {
+		if _, dup := seen[alg]; !dup {
+			seen[alg] = struct{}{}
+			out = append(out, alg)
+		}
+	}
+	return out
+}
+
 // buildAuthorizedKeysLine builds a least-privilege OpenSSH authorized_keys line
 // restricting the router key to remote loopback forwarding on configured ports only.
 func buildAuthorizedKeysLine(pubKey string, routes []Route) string {
+	return buildAuthorizedKeysLineWithWildcard(pubKey, routes, WildcardConfig{})
+}
+
+func buildAuthorizedKeysLineWithWildcard(pubKey string, routes []Route, wc WildcardConfig) string {
 	pubKey = strings.TrimSpace(pubKey)
 	if pubKey == "" {
 		return ""
 	}
-	seen := make(map[string]struct{}, len(routes))
+	seen := make(map[string]struct{}, len(routes)+1)
 	var listens []string
-	for _, r := range routes {
-		if r.RemotePort < 1024 || r.RemotePort > 65535 {
-			continue
+	addListen := func(bind string, port int) {
+		if port < 1024 || port > 65535 {
+			return
 		}
-		bind := strings.TrimSpace(r.RemoteBind)
+		bind = strings.TrimSpace(bind)
 		if bind == "" {
 			bind = "127.0.0.1"
 		}
-		spec := net.JoinHostPort(bind, strconv.Itoa(r.RemotePort))
+		spec := net.JoinHostPort(bind, strconv.Itoa(port))
 		if _, ok := seen[spec]; ok {
-			continue
+			return
 		}
 		seen[spec] = struct{}{}
 		listens = append(listens, spec)
+	}
+	for _, r := range routes {
+		addListen(r.RemoteBind, r.RemotePort)
+	}
+	if wc.Enabled {
+		addListen(wc.RemoteBind, wc.RemotePort)
 	}
 	sort.Strings(listens)
 
@@ -141,8 +193,9 @@ func probeSSHHostKey(ctx context.Context, host string, port int) (*HostKeyProbeR
 
 	var captured ssh.PublicKey
 	cfg := &ssh.ClientConfig{
-		User: "probe",
-		Auth: []ssh.AuthMethod{},
+		User:              "probe",
+		Auth:              []ssh.AuthMethod{},
+		HostKeyAlgorithms: preferredHostKeyAlgorithms(""),
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			captured = key
 			return errHostKeyProbeCaptured

@@ -1,13 +1,28 @@
 (() => {
   "use strict";
 
+  const SUBDOMAIN_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+  const DOMAIN_RE = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/;
+
   const state = {
     status: null,
     guides: null,
     devices: [],
+    plugins: [],
+    pluginsSupported: false,
+    pluginsLoaded: false,
     activeTab: "vps",
     editingID: null,
     serverCardTouched: false,
+    lastConnected: false,
+    wcDirty: false,
+    wcDraft: {
+      enabled: false,
+      base_domain: "",
+      remote_bind: "127.0.0.1",
+      remote_port: 19443,
+      services: [],
+    },
     pollTimer: null,
   };
 
@@ -94,7 +109,7 @@
         document.body.removeChild(ta);
       }
       showNotice(okMsg || "已复制到剪贴板", "success");
-    } catch (e) {
+    } catch (_) {
       showNotice("复制失败，请手动选中复制", "warn");
     }
   }
@@ -118,6 +133,31 @@
     return `${sec} 秒`;
   }
 
+  function sanitizeSubdomain(raw) {
+    return String(raw || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 63);
+  }
+
+  function normalizeBaseDomain(raw) {
+    return String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^\*\./, "")
+      .replace(/^\.+|\.+$/g, "");
+  }
+
+  function safeHTTPSURL(sub, baseDomain) {
+    const s = String(sub || "").trim().toLowerCase();
+    const b = normalizeBaseDomain(baseDomain);
+    if (!s || !b || !SUBDOMAIN_RE.test(s) || !DOMAIN_RE.test(b) || !b.includes(".")) {
+      return "";
+    }
+    return `https://${s}.${b}`;
+  }
+
   function stateBadgeMeta(st) {
     switch (st) {
       case "connected":
@@ -133,6 +173,73 @@
       default:
         return { text: "未启用", cls: "muted" };
     }
+  }
+
+  function readServerForm() {
+    return {
+      host: $("srv-host").value.trim(),
+      port: parseInt($("srv-port").value, 10) || 22,
+      user: $("srv-user").value.trim() || "zte-tunnel",
+      public_domain: $("srv-domain").value.trim(),
+      keepalive_sec: parseInt($("srv-keepalive").value, 10) || 20,
+      keepalive_max_miss: parseInt($("srv-miss").value, 10) || 3,
+      host_key_sha256: $("srv-fingerprint").value.trim(),
+      host_key_type: $("srv-keytype").value.trim(),
+    };
+  }
+
+  function renderTestResult(res) {
+    const box = $("test-result");
+    if (!box) return;
+    if (!res) {
+      box.hidden = true;
+      box.textContent = "";
+      return;
+    }
+    box.textContent = "";
+    box.className = "hint st-diag";
+    if (res.ok) {
+      box.classList.add("green");
+    } else if (res.code === "permitlisten_denied") {
+      box.classList.add("amber");
+    } else {
+      box.classList.add("red");
+    }
+    const msgEl = document.createElement("div");
+    msgEl.textContent = res.message || (res.ok ? "连接测试通过" : "连接测试失败");
+    box.appendChild(msgEl);
+    if (res.detail) {
+      const detEl = document.createElement("div");
+      detEl.className = "st-diag-detail mono";
+      detEl.textContent = `诊断详情：${res.detail}`;
+      box.appendChild(detEl);
+    }
+    box.hidden = false;
+    syncHeight();
+  }
+
+  function syncWCDraftFromStatus(wc) {
+    const src = wc || {};
+    state.wcDraft = {
+      enabled: Boolean(src.enabled),
+      base_domain: src.base_domain || (state.status && state.status.server && state.status.server.public_domain) || "",
+      remote_bind: src.remote_bind || "127.0.0.1",
+      remote_port: src.remote_port || 19443,
+      services: (src.services || []).map((svc) => ({
+        id: svc.id || "",
+        name: svc.name || "",
+        plugin_id: svc.plugin_id || "",
+        subdomain: svc.subdomain || "",
+        enabled: svc.enabled !== false,
+        target_scheme: svc.target_scheme || "http",
+        target_host: svc.target_host || "127.0.0.1",
+        target_port: svc.target_port || 8080,
+        rewrite_host: Boolean(svc.rewrite_host),
+        block_mcp: Boolean(svc.block_mcp),
+        require_gate: Boolean(svc.require_gate),
+        insecure_skip_verify: Boolean(svc.insecure_skip_verify),
+      })),
+    };
   }
 
   function renderStatus() {
@@ -154,7 +261,11 @@
       ? `已重连 ${s.reconnect_count} 次`
       : "尚未建立隧道";
 
-    $("ov-routes").textContent = `${s.active_routes} / ${(s.routes || []).length}`;
+    const wcActive = s.wildcard && s.wildcard.listening ? 1 : 0;
+    const routeLabel = wcActive > 0
+      ? `${s.active_routes} / ${(s.routes || []).length} + 泛域名`
+      : `${s.active_routes} / ${(s.routes || []).length}`;
+    $("ov-routes").textContent = routeLabel;
     $("ov-vps").textContent = s.server && s.server.host
       ? `${s.server.user}@${s.server.host}:${s.server.port}`
       : "尚未填写 VPS";
@@ -177,10 +288,14 @@
       errBox.hidden = true;
     }
 
-    // Auto-open server settings on initial unconfigured state.
-    if (!state.serverCardTouched && (!s.server.host || !s.server.host_key_sha256)) {
-      $("server-card").hidden = false;
+    // 3-step wizard auto-visibility: expand when disconnected/unconfigured, collapse smoothly once connected.
+    if (!state.serverCardTouched) {
+      $("server-card").hidden = Boolean(s.connected);
+    } else if (!state.lastConnected && s.connected) {
+      $("server-card").hidden = true;
+      state.serverCardTouched = false;
     }
+    state.lastConnected = Boolean(s.connected);
 
     // Populate server form only when not actively focused inside it.
     const srvCard = $("server-card");
@@ -205,17 +320,30 @@
       $("g-issuer").value = s.gate.totp_issuer || "ZTEPlus Tunnel";
       $("g-trust-cf").checked = Boolean(s.gate.trust_cf_header);
     }
-    if (s.gate && s.gate.totp_configured) {
-      $("totp-box").hidden = false;
-      const img = $("totp-qr-img");
-      if (!img.dataset.loaded) {
-        img.src = pluginURL(`api/gate/totp/qr?t=${Date.now()}`);
-        img.dataset.loaded = "1";
+    const totpConfigured = Boolean(s.gate && s.gate.totp_configured);
+    const totpBox = $("totp-box");
+    const totpImg = $("totp-qr-img");
+    if (totpConfigured) {
+      totpBox.hidden = false;
+      if (!totpImg.dataset.loaded) {
+        totpImg.src = pluginURL(`api/gate/totp/qr?t=${Date.now()}`);
+        totpImg.dataset.loaded = "1";
       }
+    } else {
+      totpBox.hidden = true;
+      totpImg.removeAttribute("src");
+      delete totpImg.dataset.loaded;
+      $("totp-secret-wrap").hidden = true;
+      $("totp-secret-text").textContent = "";
+    }
+
+    if (!state.wcDirty) {
+      syncWCDraftFromStatus(s.wildcard);
     }
 
     renderPresets();
     renderRoutes();
+    renderWildcardSection();
     syncHeight();
   }
 
@@ -388,38 +516,422 @@
     });
   }
 
-  function populateDevicePicker() {
-    const sel = $("r-device-pick");
-    if (!sel) return;
-    const prev = sel.value;
-    sel.textContent = "";
-    const def = document.createElement("option");
-    def.value = "";
-    def.textContent = state.devices.length > 0 ? "从局域网设备快选…" : "手动填写内网地址…";
-    sel.appendChild(def);
+  function resolvePluginTarget(p) {
+    if (p.active_admin_port && p.active_admin_port > 0) {
+      return {
+        host: "127.0.0.1",
+        port: p.active_admin_port,
+        note: `127.0.0.1:${p.active_admin_port}`,
+      };
+    }
+    const lanPorts = Array.isArray(p.lan_ports) ? p.lan_ports : [];
+    for (const lp of lanPorts) {
+      const m = /^([1-9][0-9]{0,4})\/tcp$/i.exec(String(lp).trim());
+      if (m) {
+        const port = parseInt(m[1], 10);
+        if (port >= 1 && port <= 65535) {
+          return {
+            host: "__LAN_IP__",
+            port,
+            note: `LAN:${port}`,
+          };
+        }
+      }
+    }
+    return null;
+  }
 
-    const optLocal = document.createElement("option");
-    optLocal.value = "127.0.0.1";
-    optLocal.textContent = "路由器本机回环 (127.0.0.1)";
-    sel.appendChild(optLocal);
+  function renderWildcardPlugins() {
+    const desc = $("wc-plugins-desc");
+    const bar = $("wc-plugins-bar");
+    if (!desc || !bar) return;
+    bar.textContent = "";
 
-    const optLan = document.createElement("option");
-    optLan.value = "__LAN_IP__";
-    optLan.textContent = `路由器原厂 LAN (${(state.status && state.status.lan_ip) || "192.168.5.1"})`;
-    sel.appendChild(optLan);
+    if (!state.pluginsLoaded) {
+      desc.textContent = "正在从宿主读取已安装插件…";
+      return;
+    }
+    if (!state.pluginsSupported) {
+      desc.textContent = "当前宿主版本不支持插件自动发现（需 ZTEPlus v2.2+），仍可直接添加面板、原厂后台、局域网设备或自定义服务。";
+      return;
+    }
+    const others = state.plugins.filter((p) => p.id && p.id !== "ssh-tunnel");
+    if (others.length === 0) {
+      desc.textContent = "暂未发现其他已安装插件，可从右侧快捷添加面板、原厂后台或局域网设备。";
+      return;
+    }
+    desc.textContent = "勾选即可加入泛域名入口列表（点击下方「保存并应用泛域名入口」后生效）：";
 
-    state.devices.forEach((d) => {
-      const opt = document.createElement("option");
-      opt.value = d.ip;
-      const label = d.alias || d.hostname || d.vendor || d.mac;
-      opt.textContent = `${label} (${d.ip})${d.online ? "" : " · 离线"}`;
-      sel.appendChild(opt);
+    others.forEach((p) => {
+      const target = resolvePluginTarget(p);
+      const checked = state.wcDraft.services.some((svc) => svc.plugin_id === p.id && svc.enabled);
+      const existingIdx = state.wcDraft.services.findIndex((svc) => svc.plugin_id === p.id);
+
+      const chip = document.createElement("label");
+      chip.className = "st-plugin-chip" + (target ? "" : " disabled");
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = checked;
+      cb.disabled = !target;
+      if (target) {
+        cb.addEventListener("change", () => {
+          state.wcDirty = true;
+          const idx = state.wcDraft.services.findIndex((svc) => svc.plugin_id === p.id);
+          if (cb.checked) {
+            if (idx >= 0) {
+              state.wcDraft.services[idx].enabled = true;
+            } else {
+              state.wcDraft.services.push({
+                id: uniqueIngressID(p.id),
+                name: p.name || p.id,
+                plugin_id: p.id,
+                subdomain: uniqueSubdomain(p.id),
+                enabled: true,
+                target_scheme: "http",
+                target_host: target.host,
+                target_port: target.port,
+                rewrite_host: false,
+                block_mcp: false,
+                require_gate: true,
+                insecure_skip_verify: false,
+              });
+            }
+          } else if (idx >= 0) {
+            state.wcDraft.services[idx].enabled = false;
+          }
+          renderWildcardServices();
+          renderWildcardPlugins();
+          syncHeight();
+        });
+      } else if (existingIdx < 0) {
+        chip.title = "该插件仅使用 Unix Socket 界面，可通过 ZTEPlus 面板访问";
+      }
+      chip.appendChild(cb);
+
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = p.name || p.id;
+      chip.appendChild(nameSpan);
+
+      const note = document.createElement("small");
+      note.className = "mono";
+      note.textContent = target
+        ? `${target.note}${p.running ? "" : " · 未运行"}`
+        : "仅通过面板访问";
+      chip.appendChild(note);
+
+      bar.appendChild(chip);
     });
-    sel.value = prev;
+  }
+
+  function uniqueIngressID(seed) {
+    const base = sanitizeSubdomain(seed).slice(0, 24) || "svc";
+    const used = new Set(state.wcDraft.services.map((s) => s.id));
+    if (!used.has(base)) return base;
+    for (let i = 2; i < 100; i++) {
+      const cand = `${base}-${i}`;
+      if (!used.has(cand)) return cand;
+    }
+    return `svc-${Date.now().toString(36).slice(-5)}`;
+  }
+
+  function uniqueSubdomain(seed) {
+    const base = sanitizeSubdomain(seed).slice(0, 48) || "app";
+    const used = new Set(state.wcDraft.services.map((s) => String(s.subdomain || "").toLowerCase()));
+    if (!used.has(base)) return base;
+    for (let i = 2; i < 100; i++) {
+      const cand = `${base}-${i}`;
+      if (!used.has(cand)) return cand;
+    }
+    return `app-${Date.now().toString(36).slice(-4)}`;
+  }
+
+  function addIngressShortcut(spec) {
+    state.wcDirty = true;
+    state.wcDraft.services.push({
+      id: uniqueIngressID(spec.subdomain || spec.name),
+      name: spec.name,
+      plugin_id: spec.plugin_id || "",
+      subdomain: uniqueSubdomain(spec.subdomain || spec.name),
+      enabled: true,
+      target_scheme: spec.target_scheme || "http",
+      target_host: spec.target_host || "127.0.0.1",
+      target_port: spec.target_port || 8080,
+      rewrite_host: Boolean(spec.rewrite_host),
+      block_mcp: Boolean(spec.block_mcp),
+      require_gate: spec.require_gate !== false,
+      insecure_skip_verify: Boolean(spec.insecure_skip_verify),
+    });
+    renderWildcardServices();
+    renderWildcardPlugins();
+    syncHeight();
+  }
+
+  function renderWildcardServices() {
+    const list = $("wc-services-list");
+    const empty = $("wc-services-empty");
+    if (!list || !empty) return;
+    const services = state.wcDraft.services || [];
+    const liveByID = new Map(
+      ((state.status && state.status.wildcard && state.status.wildcard.services) || []).map((s) => [s.id, s])
+    );
+    const liveListening = Boolean(state.status && state.status.wildcard && state.status.wildcard.listening);
+    const baseDomain = normalizeBaseDomain(state.wcDraft.base_domain);
+
+    list.textContent = "";
+    empty.hidden = services.length > 0;
+
+    services.forEach((svc, idx) => {
+      const live = liveByID.get(svc.id);
+      const item = document.createElement("div");
+      item.className = "st-wc-item";
+
+      const top = document.createElement("div");
+      top.className = "st-route-top";
+
+      const left = document.createElement("div");
+      left.className = "st-route-title";
+
+      const enLabel = document.createElement("label");
+      enLabel.className = "row";
+      const enBox = document.createElement("input");
+      enBox.type = "checkbox";
+      enBox.checked = Boolean(svc.enabled);
+      enBox.addEventListener("change", () => {
+        state.wcDirty = true;
+        svc.enabled = enBox.checked;
+        renderWildcardPlugins();
+      });
+      const titleText = document.createElement("span");
+      titleText.className = "st-route-name";
+      titleText.textContent = svc.name || svc.subdomain || `服务 #${idx + 1}`;
+      enLabel.appendChild(enBox);
+      enLabel.appendChild(titleText);
+      left.appendChild(enLabel);
+
+      const urlStr = safeHTTPSURL(svc.subdomain, baseDomain);
+      if (urlStr) {
+        if (svc.enabled && liveListening && live && live.enabled) {
+          const link = document.createElement("a");
+          link.className = "st-wc-link mono";
+          link.href = urlStr;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = urlStr;
+          left.appendChild(link);
+        } else {
+          const span = document.createElement("span");
+          span.className = "muted mono";
+          span.style.fontSize = "12px";
+          span.textContent = urlStr;
+          left.appendChild(span);
+        }
+        const cpBtn = document.createElement("button");
+        cpBtn.type = "button";
+        cpBtn.className = "btn ghost st-btn-sm";
+        cpBtn.textContent = "复制链接";
+        cpBtn.addEventListener("click", () => {
+          const curURL = safeHTTPSURL(svc.subdomain, state.wcDraft.base_domain) || urlStr;
+          copyText(curURL, `已复制 ${curURL}`);
+        });
+        left.appendChild(cpBtn);
+      }
+
+      const right = document.createElement("div");
+      right.className = "st-route-actions";
+      if (live) {
+        const stats = document.createElement("span");
+        stats.className = "muted mono";
+        stats.style.fontSize = "11.5px";
+        stats.textContent = `请求 ${live.total_requests || 0} · ↓${formatBytes(live.rx_bytes)} ↑${formatBytes(live.tx_bytes)}`;
+        right.appendChild(stats);
+      }
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn ghost st-btn-sm";
+      delBtn.textContent = "移除";
+      delBtn.addEventListener("click", () => {
+        state.wcDirty = true;
+        state.wcDraft.services.splice(idx, 1);
+        renderWildcardServices();
+        renderWildcardPlugins();
+        syncHeight();
+      });
+      right.appendChild(delBtn);
+
+      top.appendChild(left);
+      top.appendChild(right);
+      item.appendChild(top);
+
+      const fields = document.createElement("div");
+      fields.className = "st-wc-fields";
+
+      const makeInput = (labelText, value, type, onChange, opts = {}) => {
+        const wrap = document.createElement("label");
+        const sp = document.createElement("span");
+        sp.textContent = labelText;
+        const inp = document.createElement("input");
+        inp.type = type;
+        inp.value = value;
+        if (opts.mono) inp.className = "mono";
+        if (opts.placeholder) inp.placeholder = opts.placeholder;
+        if (opts.min !== undefined) inp.min = String(opts.min);
+        if (opts.max !== undefined) inp.max = String(opts.max);
+        inp.addEventListener("input", () => {
+          state.wcDirty = true;
+          onChange(inp.value);
+        });
+        wrap.appendChild(sp);
+        wrap.appendChild(inp);
+        return wrap;
+      };
+
+      fields.appendChild(makeInput("显示名称", svc.name || "", "text", (v) => {
+        svc.name = v;
+        titleText.textContent = v || svc.subdomain || `服务 #${idx + 1}`;
+      }));
+      fields.appendChild(makeInput("子域名前缀", svc.subdomain || "", "text", (v) => {
+        svc.subdomain = sanitizeSubdomain(v);
+      }, { mono: true, placeholder: "例如 panel" }));
+
+      const schWrap = document.createElement("label");
+      const schLbl = document.createElement("span");
+      schLbl.textContent = "协议";
+      const schSel = document.createElement("select");
+      ["http", "https"].forEach((s) => {
+        const o = document.createElement("option");
+        o.value = s;
+        o.textContent = s;
+        schSel.appendChild(o);
+      });
+      schSel.value = svc.target_scheme || "http";
+      schSel.addEventListener("change", () => {
+        state.wcDirty = true;
+        svc.target_scheme = schSel.value;
+      });
+      schWrap.appendChild(schLbl);
+      schWrap.appendChild(schSel);
+      fields.appendChild(schWrap);
+
+      fields.appendChild(makeInput("内网地址", svc.target_host || "", "text", (v) => {
+        svc.target_host = v.trim();
+      }, { mono: true, placeholder: "127.0.0.1" }));
+      fields.appendChild(makeInput("端口", String(svc.target_port || ""), "number", (v) => {
+        svc.target_port = parseInt(v, 10) || 0;
+      }, { mono: true, min: 1, max: 65535 }));
+
+      item.appendChild(fields);
+
+      const flags = document.createElement("div");
+      flags.className = "st-wc-flags";
+      const makeFlag = (labelText, checked, onChange) => {
+        const lbl = document.createElement("label");
+        lbl.className = "row";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(checked);
+        cb.addEventListener("change", () => {
+          state.wcDirty = true;
+          onChange(cb.checked);
+        });
+        const sp = document.createElement("span");
+        sp.textContent = labelText;
+        lbl.appendChild(cb);
+        lbl.appendChild(sp);
+        return lbl;
+      };
+      flags.appendChild(makeFlag("内建门禁", svc.require_gate, (v) => { svc.require_gate = v; }));
+      flags.appendChild(makeFlag("拦截 MCP/HA", svc.block_mcp, (v) => { svc.block_mcp = v; }));
+      flags.appendChild(makeFlag("改写 Host（原厂 :80）", svc.rewrite_host, (v) => { svc.rewrite_host = v; }));
+      flags.appendChild(makeFlag("跳过自签 TLS", svc.insecure_skip_verify, (v) => { svc.insecure_skip_verify = v; }));
+      item.appendChild(flags);
+
+      list.appendChild(item);
+    });
+  }
+
+  function renderWildcardSection() {
+    const wcLive = (state.status && state.status.wildcard) || {};
+    const badge = $("wc-badge");
+    if (badge) {
+      if (wcLive.listening) {
+        badge.className = "badge green";
+        badge.textContent = `监听中 · ${wcLive.active_count || 0} 个子域`;
+      } else if (wcLive.enabled && wcLive.last_error) {
+        badge.className = "badge red";
+        badge.textContent = "映射失败";
+      } else if (wcLive.enabled && wcLive.active_count > 0) {
+        badge.className = "badge amber";
+        badge.textContent = "等待隧道";
+      } else if (wcLive.enabled) {
+        badge.className = "badge amber";
+        badge.textContent = "待勾选服务";
+      } else {
+        badge.className = "badge muted";
+        badge.textContent = "未启用";
+      }
+    }
+
+    const errHint = $("wc-error-hint");
+    if (errHint) {
+      if (wcLive.last_error) {
+        errHint.textContent = wcLive.last_error;
+        errHint.hidden = false;
+      } else {
+        errHint.hidden = true;
+      }
+    }
+
+    const wcCard = $("wildcard-card");
+    if (wcCard && !wcCard.contains(document.activeElement)) {
+      $("wc-enabled").checked = Boolean(state.wcDraft.enabled);
+      $("wc-domain").value = state.wcDraft.base_domain || "";
+      $("wc-bind").value = state.wcDraft.remote_bind || "127.0.0.1";
+      $("wc-port").value = state.wcDraft.remote_port || 19443;
+      renderWildcardServices();
+    }
+    renderWildcardPlugins();
+  }
+
+  function populateDevicePicker() {
+    const fillSelect = (sel, firstLabel) => {
+      if (!sel) return;
+      const prev = sel.value;
+      sel.textContent = "";
+      const def = document.createElement("option");
+      def.value = "";
+      def.textContent = firstLabel;
+      sel.appendChild(def);
+
+      const optLocal = document.createElement("option");
+      optLocal.value = "127.0.0.1";
+      optLocal.textContent = "路由器本机回环 (127.0.0.1)";
+      sel.appendChild(optLocal);
+
+      const optLan = document.createElement("option");
+      optLan.value = "__LAN_IP__";
+      optLan.textContent = `路由器原厂 LAN (${(state.status && state.status.lan_ip) || "192.168.5.1"})`;
+      sel.appendChild(optLan);
+
+      state.devices.forEach((d) => {
+        const opt = document.createElement("option");
+        opt.value = d.ip;
+        const label = d.alias || d.hostname || d.vendor || d.mac;
+        opt.textContent = `${label} (${d.ip})${d.online ? "" : " · 离线"}`;
+        sel.appendChild(opt);
+      });
+      sel.value = prev;
+    };
+
+    fillSelect($("r-device-pick"), state.devices.length > 0 ? "从局域网设备快选…" : "手动填写内网地址…");
+    fillSelect($("wc-device-pick"), "+ 从局域网设备添加…");
   }
 
   function nextFreeRemotePort(preferred) {
     const used = new Set(((state.status && state.status.routes) || []).map((r) => r.remote_port));
+    if (state.status && state.status.wildcard && state.status.wildcard.enabled) {
+      used.add(state.status.wildcard.remote_port);
+    }
     let p = preferred || 18080;
     while (used.has(p) && p < 65500) p++;
     return p;
@@ -571,6 +1083,38 @@
     } catch (_) {}
   }
 
+  async function loadPlugins() {
+    try {
+      const res = await api("api/plugins");
+      state.pluginsSupported = Boolean(res.supported);
+      state.plugins = Array.isArray(res.plugins) ? res.plugins : [];
+    } catch (_) {
+      state.pluginsSupported = false;
+      state.plugins = [];
+    } finally {
+      state.pluginsLoaded = true;
+      renderWildcardPlugins();
+      syncHeight();
+    }
+  }
+
+  async function saveServerConfig(enableNow) {
+    const body = { server: readServerForm() };
+    if (enableNow !== undefined) body.enabled = enableNow;
+    state.status = await api("api/server", { method: "PUT", body });
+    if (enableNow) {
+      state.serverCardTouched = true;
+    }
+    renderStatus();
+    await loadGuides();
+    if (enableNow) {
+      showNotice("已保存 VPS 设置并启动连接，正在建立隧道…", "success");
+      setTimeout(() => loadStatus().catch(() => {}), 1000);
+    } else {
+      showNotice("VPS 设置已保存", "success");
+    }
+  }
+
   function bindEvents() {
     $("master-enabled").addEventListener("change", async (e) => {
       const want = e.target.checked;
@@ -583,6 +1127,7 @@
         showNotice(want ? "SSH 穿透已启用，正在建立连接" : "SSH 穿透已停用", "success");
       } catch (err) {
         e.target.checked = !want;
+        state.serverCardTouched = true;
         $("server-card").hidden = false;
         showNotice(err.message, "error");
       }
@@ -626,7 +1171,7 @@
         });
         $("srv-fingerprint").value = res.fingerprint_sha256 || "";
         $("srv-keytype").value = res.key_type || "";
-        showNotice(`探测成功（${res.key_type} · 延迟 ${res.latency_ms}ms），核对无误后请点击「保存 VPS 设置」`, "success");
+        showNotice(`探测成功（${res.key_type} · 延迟 ${res.latency_ms}ms），请继续完成第 2、3 步`, "success");
       } catch (err) {
         showNotice(`探测失败：${err.message}`, "error");
       } finally {
@@ -635,34 +1180,55 @@
       }
     });
 
-    $("server-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
+    $("btn-test-server").addEventListener("click", async () => {
+      const btn = $("btn-test-server");
+      btn.disabled = true;
+      btn.textContent = "诊断中…";
       try {
-        state.status = await api("api/server", {
-          method: "PUT",
-          body: {
-            server: {
-              host: $("srv-host").value.trim(),
-              port: parseInt($("srv-port").value, 10) || 22,
-              user: $("srv-user").value.trim() || "zte-tunnel",
-              public_domain: $("srv-domain").value.trim(),
-              keepalive_sec: parseInt($("srv-keepalive").value, 10) || 20,
-              keepalive_max_miss: parseInt($("srv-miss").value, 10) || 3,
-              host_key_sha256: $("srv-fingerprint").value.trim(),
-              host_key_type: $("srv-keytype").value.trim(),
-            },
-          },
+        const res = await api("api/server/test", {
+          method: "POST",
+          body: { server: readServerForm() },
         });
-        renderStatus();
-        await loadGuides();
-        showNotice("VPS 设置已保存", "success");
+        renderTestResult(res);
+        showNotice(res.message || (res.ok ? "连接测试通过" : "连接测试失败"), res.ok ? "success" : "warn");
+      } catch (err) {
+        renderTestResult({ ok: false, code: "error", message: `测试请求失败：${err.message}` });
+        showNotice(`测试失败：${err.message}`, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "测试连接";
+      }
+    });
+
+    $("btn-save-only").addEventListener("click", async () => {
+      try {
+        await saveServerConfig(undefined);
       } catch (err) {
         showNotice(`保存失败：${err.message}`, "error");
       }
     });
 
+    $("server-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await saveServerConfig(true);
+      } catch (err) {
+        showNotice(`保存并连接失败：${err.message}`, "error");
+      }
+    });
+
     $("btn-copy-authline").addEventListener("click", () => {
       copyText(state.status && state.status.authorized_keys_line, "已复制受限 authorized_keys 行");
+    });
+    $("btn-copy-vps-script").addEventListener("click", async () => {
+      try {
+        if (!state.guides || !state.guides.vps_setup_script) {
+          await loadGuides();
+        }
+        await copyText(state.guides && state.guides.vps_setup_script, "已复制 VPS 一键加固脚本");
+      } catch (err) {
+        showNotice(`加载脚本失败：${err.message}`, "error");
+      }
     });
     $("btn-copy-pubkey").addEventListener("click", () => {
       copyText(state.status && state.status.public_key, "已复制 Ed25519 公钥");
@@ -735,6 +1301,112 @@
         showNotice(state.editingID ? "规则已更新并热生效" : "规则已添加（如 VPS 已限制端口，请同步更新 authorized_keys）", "success");
       } catch (err) {
         showNotice(`保存规则失败：${err.message}`, "error");
+      }
+    });
+
+    // Wildcard Ingress events
+    $("btn-refresh-plugins").addEventListener("click", () => loadPlugins());
+    $("wc-enabled").addEventListener("change", (e) => {
+      state.wcDirty = true;
+      state.wcDraft.enabled = e.target.checked;
+    });
+    $("wc-domain").addEventListener("input", (e) => {
+      state.wcDirty = true;
+      state.wcDraft.base_domain = e.target.value;
+    });
+    $("wc-bind").addEventListener("change", (e) => {
+      state.wcDirty = true;
+      state.wcDraft.remote_bind = e.target.value;
+    });
+    $("wc-port").addEventListener("input", (e) => {
+      state.wcDirty = true;
+      state.wcDraft.remote_port = parseInt(e.target.value, 10) || 19443;
+    });
+
+    $("btn-wc-add-panel").addEventListener("click", () => {
+      addIngressShortcut({
+        name: "ZTEPlus 面板",
+        subdomain: "panel",
+        target_scheme: "http",
+        target_host: "127.0.0.1",
+        target_port: 9099,
+        block_mcp: true,
+        require_gate: true,
+      });
+    });
+    $("btn-wc-add-stock").addEventListener("click", () => {
+      addIngressShortcut({
+        name: "中兴原厂后台",
+        subdomain: "stock",
+        target_scheme: "http",
+        target_host: "__LAN_IP__",
+        target_port: 80,
+        rewrite_host: true,
+        require_gate: true,
+      });
+    });
+    $("btn-wc-add-custom").addEventListener("click", () => {
+      addIngressShortcut({
+        name: "自定义服务",
+        subdomain: "app",
+        target_scheme: "http",
+        target_host: "127.0.0.1",
+        target_port: 8080,
+        require_gate: true,
+      });
+    });
+    $("wc-device-pick").addEventListener("change", (e) => {
+      const val = e.target.value;
+      if (!val) return;
+      const dev = state.devices.find((d) => d.ip === val);
+      const label = val === "127.0.0.1"
+        ? "路由器本机"
+        : val === "__LAN_IP__"
+        ? "原厂后台"
+        : (dev && (dev.alias || dev.hostname || dev.vendor)) || val;
+      addIngressShortcut({
+        name: label,
+        subdomain: val === "__LAN_IP__" ? "stock" : sanitizeSubdomain((dev && (dev.hostname || dev.alias)) || "device"),
+        target_scheme: "http",
+        target_host: val,
+        target_port: val === "__LAN_IP__" ? 80 : 8080,
+        rewrite_host: val === "__LAN_IP__",
+        require_gate: true,
+      });
+      e.target.value = "";
+    });
+
+    $("wc-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const payload = {
+        enabled: $("wc-enabled").checked,
+        base_domain: normalizeBaseDomain($("wc-domain").value),
+        remote_bind: $("wc-bind").value,
+        remote_port: parseInt($("wc-port").value, 10) || 19443,
+        services: state.wcDraft.services.map((svc) => ({
+          id: svc.id,
+          name: String(svc.name || "").trim(),
+          plugin_id: svc.plugin_id || "",
+          subdomain: sanitizeSubdomain(svc.subdomain),
+          enabled: Boolean(svc.enabled),
+          target_scheme: svc.target_scheme || "http",
+          target_host: String(svc.target_host || "").trim(),
+          target_port: parseInt(svc.target_port, 10) || 0,
+          rewrite_host: Boolean(svc.rewrite_host),
+          block_mcp: Boolean(svc.block_mcp),
+          require_gate: Boolean(svc.require_gate),
+          insecure_skip_verify: Boolean(svc.insecure_skip_verify),
+        })),
+      };
+      try {
+        state.status = await api("api/ingress", { method: "PUT", body: payload });
+        state.wcDirty = false;
+        syncWCDraftFromStatus(state.status.wildcard);
+        renderStatus();
+        await loadGuides();
+        showNotice("泛域名入口已保存并热生效（请同步更新 VPS authorized_keys 与泛域名解析）", "success");
+      } catch (err) {
+        showNotice(`保存泛域名入口失败：${err.message}`, "error");
       }
     });
 
@@ -816,7 +1488,7 @@
     bindEvents();
     try {
       await loadStatus();
-      await Promise.all([loadGuides(), loadDevices()]);
+      await Promise.all([loadGuides(), loadDevices(), loadPlugins()]);
     } catch (err) {
       showNotice(`加载状态失败：${err.message}`, "error");
     }

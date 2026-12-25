@@ -3,21 +3,62 @@ package applet
 import "time"
 
 const (
-	pluginID       = "ssh-tunnel"
-	maxRoutes      = 32
-	minFreeFlash   = 2_621_440 // 2.5 MiB hard floor matching ZTEPlus policy
-	lanIPSentinel  = "__LAN_IP__"
-	gateCookieName = "__zteplus_tunnel_gate"
-	gatePathPrefix = "/__zte_gate"
+	pluginID            = "ssh-tunnel"
+	maxRoutes           = 32
+	maxIngressServices  = 32
+	defaultWildcardBind = "127.0.0.1"
+	defaultWildcardPort = 19443
+	minFreeFlash        = 2_621_440 // 2.5 MiB hard floor matching ZTEPlus policy
+	lanIPSentinel       = "__LAN_IP__"
+	gateCookieName      = "__zteplus_tunnel_gate"
+	gatePathPrefix      = "/__zte_gate"
 )
 
 // Config is the persisted non-secret configuration stored in config.json.
 type Config struct {
-	Version int          `json:"version"`
-	Enabled bool         `json:"enabled"`
-	Server  ServerConfig `json:"server"`
-	Gate    GateSettings `json:"gate"`
-	Routes  []Route      `json:"routes"`
+	Version  int            `json:"version"`
+	Enabled  bool           `json:"enabled"`
+	Server   ServerConfig   `json:"server"`
+	Gate     GateSettings   `json:"gate"`
+	Routes   []Route        `json:"routes"`
+	Wildcard WildcardConfig `json:"wildcard"`
+}
+
+// WildcardConfig configures single-port Host-based wildcard ingress multiplexing.
+type WildcardConfig struct {
+	Enabled    bool             `json:"enabled"`
+	BaseDomain string           `json:"base_domain,omitempty"`
+	RemoteBind string           `json:"remote_bind,omitempty"`
+	RemotePort int              `json:"remote_port,omitempty"`
+	Services   []IngressService `json:"services"`
+}
+
+// IngressService maps a single exact subdomain (<Subdomain>.<BaseDomain>) to a LAN/local service.
+type IngressService struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	PluginID           string `json:"plugin_id,omitempty"`
+	Subdomain          string `json:"subdomain"`
+	Enabled            bool   `json:"enabled"`
+	TargetScheme       string `json:"target_scheme,omitempty"` // "http" | "https"
+	TargetHost         string `json:"target_host"`
+	TargetPort         int    `json:"target_port"`
+	RewriteHost        bool   `json:"rewrite_host"`
+	BlockMCP           bool   `json:"block_mcp"`
+	RequireGate        bool   `json:"require_gate"`
+	InsecureSkipVerify bool   `json:"insecure_skip_verify,omitempty"`
+}
+
+// Clone returns a deep copy of Config.
+func (w WildcardConfig) Clone() WildcardConfig {
+	out := w
+	if len(w.Services) > 0 {
+		out.Services = make([]IngressService, len(w.Services))
+		copy(out.Services, w.Services)
+	} else {
+		out.Services = []IngressService{}
+	}
+	return out
 }
 
 // ServerConfig configures the remote SSH VPS endpoint.
@@ -78,6 +119,7 @@ func (c Config) Clone() Config {
 	} else {
 		out.Routes = []Route{}
 	}
+	out.Wildcard = c.Wildcard.Clone()
 	return out
 }
 
@@ -101,6 +143,29 @@ type GatePublicStatus struct {
 	TOTPConfigured     bool `json:"totp_configured"`
 }
 
+// IngressServiceStatus combines configured wildcard ingress service fields with live counters.
+type IngressServiceStatus struct {
+	IngressService
+	ResolvedTarget string `json:"resolved_target"`
+	FQDN           string `json:"fqdn,omitempty"`
+	TotalRequests  int64  `json:"total_requests"`
+	RxBytes        int64  `json:"rx_bytes"`
+	TxBytes        int64  `json:"tx_bytes"`
+}
+
+// WildcardStatus exposes single-port wildcard ingress runtime state.
+type WildcardStatus struct {
+	Enabled       bool                   `json:"enabled"`
+	BaseDomain    string                 `json:"base_domain,omitempty"`
+	RemoteBind    string                 `json:"remote_bind"`
+	RemotePort    int                    `json:"remote_port"`
+	Listening     bool                   `json:"listening"`
+	ActiveCount   int                    `json:"active_count"`
+	TotalRequests int64                  `json:"total_requests"`
+	LastError     string                 `json:"last_error,omitempty"`
+	Services      []IngressServiceStatus `json:"services"`
+}
+
 // StatusResponse is returned by GET /api/status.
 type StatusResponse struct {
 	Enabled        bool             `json:"enabled"`
@@ -117,6 +182,7 @@ type StatusResponse struct {
 	Server         ServerConfig     `json:"server"`
 	Gate           GatePublicStatus `json:"gate"`
 	Routes         []RouteStatus    `json:"routes"`
+	Wildcard       WildcardStatus   `json:"wildcard"`
 	ActiveRoutes   int              `json:"active_routes"`
 	TotalConns     int64            `json:"total_conns"`
 	TotalRxBytes   int64            `json:"total_rx_bytes"`
@@ -153,6 +219,32 @@ type LANDevice struct {
 	Alias    string `json:"alias,omitempty"`
 	Vendor   string `json:"vendor,omitempty"`
 	Online   bool   `json:"online"`
+}
+
+// HostPlugin is a sanitized read-only plugin entry returned from host_api /v1/plugins.
+type HostPlugin struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Kind            string   `json:"kind"`
+	Running         bool     `json:"running"`
+	State           string   `json:"state"`
+	WebUIPath       string   `json:"web_ui_path,omitempty"`
+	DirectUIURL     string   `json:"direct_ui_url,omitempty"`
+	ActiveAdminPort int      `json:"active_admin_port,omitempty"`
+	LANPorts        []string `json:"lan_ports,omitempty"`
+}
+
+// ConnectionTestResult is returned by POST /api/server/test with precise Chinese diagnostics.
+type ConnectionTestResult struct {
+	OK            bool     `json:"ok"`
+	Code          string   `json:"code"` // ok | invalid_config | unreachable | hostkey_mismatch | auth_rejected | permitlisten_denied | handshake_failed
+	Message       string   `json:"message"`
+	Detail        string   `json:"detail,omitempty"`
+	LatencyMs     int64    `json:"latency_ms,omitempty"`
+	HostKeyType   string   `json:"host_key_type,omitempty"`
+	HostKeySHA256 string   `json:"host_key_sha256,omitempty"`
+	TestedPorts   []string `json:"tested_ports,omitempty"`
+	RejectedPorts []string `json:"rejected_ports,omitempty"`
 }
 
 // HostKeyProbeResult is returned by POST /api/server/probe.
@@ -334,6 +426,11 @@ func defaultConfig() Config {
 				TargetHost: "127.0.0.1",
 				TargetPort: 22,
 			},
+		},
+		Wildcard: WildcardConfig{
+			RemoteBind: defaultWildcardBind,
+			RemotePort: defaultWildcardPort,
+			Services:   []IngressService{},
 		},
 	}
 }

@@ -61,6 +61,21 @@ func isBlockedMCPPath(rawPath string) bool {
 		strings.HasPrefix(cleaned, "/api/v1/ha/")
 }
 
+func isBlockedMCPRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	if isBlockedMCPPath(r.URL.Path) {
+		return true
+	}
+	if raw := r.URL.RawPath; raw != "" {
+		if unesc, err := url.PathUnescape(raw); err == nil && isBlockedMCPPath(unesc) {
+			return true
+		}
+	}
+	return false
+}
+
 func buildRouteHTTPHandler(route Route, store *Store, gate *GateManager, counters *routeCounters) http.Handler {
 	transport := &http.Transport{
 		Proxy: nil,
@@ -186,7 +201,7 @@ func buildRouteHTTPHandler(route Route, store *Store, gate *GateManager, counter
 
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		counters.totalRequests.Add(1)
-		if route.BlockMCP && isBlockedMCPPath(r.URL.Path) {
+		if route.BlockMCP && isBlockedMCPRequest(r) {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":"mcp_blocked","message":"此远程穿透规则已禁用 MCP/HA 接口访问"}`))
