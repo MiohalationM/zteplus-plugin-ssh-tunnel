@@ -1,0 +1,59 @@
+{
+  "format": 1,
+  "id": "ssh-tunnel",
+  "name": "SSH 内网穿透",
+  "version": "1.0.0",
+  "revision": 1,
+  "min_host_version": "2.1.0",
+  "description": "免服务端安装的通用 SSH 反向穿透网关：通过任意 Linux VPS（配合 Cloudflare Tunnel / Caddy / Nginx / 1Panel 或本地跳板），安全远程访问 ZTEPlus 面板、原厂后台、路由器 SSH、NAS 与 Home Assistant，内置可选 TOTP 零信任门禁与限时自动关门。",
+  "author": "ZTEPlus Official",
+  "homepage": "https://github.com/MiohalationM/zteplus-plugin-ssh-tunnel",
+  "arch": "arm64",
+  "kind": "service",
+  "entry": "bin/run.sh",
+  "restart": "on_failure",
+  "memory_mb": 32,
+  "cpu_affinity": "auto",
+  "host_api": [
+    "notify",
+    "devices:read",
+    "network:read",
+    "events:sub",
+    "summary:write"
+  ],
+  "requires_pkg": {
+    "id": "zteplus-box",
+    "min_version": "2.1.0",
+    "repo": "MiohalationM/zteplus-plugin-box",
+    "optional": true
+  },
+  "web_ui": {
+    "unix_socket": true,
+    "path": "/",
+    "mount": "menu",
+    "title": "SSH 穿透"
+  },
+  "healthcheck": {
+    "http_path": "/api/health",
+    "interval_s": 30,
+    "timeout_s": 5,
+    "retries": 3
+  },
+  "actions": [
+    {
+      "id": "status",
+      "label": "查看隧道状态",
+      "command": "scripts/status.sh",
+      "timeout_s": 10
+    },
+    {
+      "id": "reconnect",
+      "label": "立即重连",
+      "command": "scripts/reconnect.sh",
+      "timeout_s": 10
+    }
+  ],
+  "mcp": {
+    "expose_status": true
+  }
+}

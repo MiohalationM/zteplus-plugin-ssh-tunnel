@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SSH 内网穿透</title>
+  <link rel="stylesheet" href="/api/v1/rpkg-sdk/theme.css">
+  <link rel="stylesheet" href="style.css">
+  <script src="/api/v1/rpkg-sdk/bridge.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="stack st-root">
+    <!-- 顶部状态概览 -->
+    <section class="card">
+      <div class="card-head st-head">
+        <div>
+          <div class="row wrap st-title-row">
+            <h1>SSH 内网穿透</h1>
+            <span id="state-badge" class="badge muted">读取中</span>
+          </div>
+          <p class="muted">免服务端安装的通用 SSH 反向穿透网关，通过任意 Linux VPS 与 Cloudflare / Caddy / Nginx 安全访问家里路由器与内网服务。</p>
+        </div>
+        <div class="row wrap st-actions">
+          <label class="row st-master-toggle" for="master-enabled">
+            <input id="master-enabled" class="toggle" type="checkbox" aria-label="启用 SSH 穿透">
+            <span id="master-enabled-label">未启用</span>
+          </label>
+          <button id="btn-reconnect" class="btn" type="button">立即重连</button>
+          <button id="btn-toggle-server" class="btn primary" type="button">VPS 与密钥</button>
+        </div>
+      </div>
+
+      <div class="metrics st-metrics">
+        <div class="metric">
+          <small>隧道状态</small>
+          <strong id="ov-state" class="st-metric-sm">-</strong>
+          <span id="ov-latency" class="muted mono st-sub">延迟 -</span>
+        </div>
+        <div class="metric">
+          <small>活跃规则</small>
+          <strong id="ov-routes">0 / 0</strong>
+          <span id="ov-vps" class="muted mono st-sub">未配置 VPS</span>
+        </div>
+        <div class="metric">
+          <small>实时连接与流量</small>
+          <strong id="ov-traffic" class="st-metric-sm">0 B</strong>
+          <span id="ov-conns" class="muted mono st-sub">0 个活跃连接</span>
+        </div>
+        <div class="metric">
+          <small>内建安全门禁</small>
+          <strong id="ov-gate" class="st-metric-sm">关闭</strong>
+          <span id="ov-lan" class="muted mono st-sub">LAN -</span>
+        </div>
+      </div>
+
+      <div id="last-error-hint" class="hint amber st-mt" hidden></div>
+    </section>
+
+    <div id="notice" class="hint" role="status" aria-live="polite" hidden></div>
+
+    <!-- VPS 服务器与 SSH 密钥设置卡 -->
+    <section id="server-card" class="card" hidden>
+      <div class="card-head">
+        <div>
+          <h2>VPS 服务器与 SSH 密钥</h2>
+          <p class="muted">仅需任意一台带 OpenSSH 的 Linux VPS，支持无 Shell 权限受限账号（nologin + permitlisten）。</p>
+        </div>
+        <button id="btn-close-server" class="btn ghost" type="button">收起</button>
+      </div>
+
+      <form id="server-form" class="stack st-form" novalidate>
+        <div class="st-grid-3">
+          <label for="srv-host">
+            <span>VPS 地址（IP 或域名）</span>
+            <input id="srv-host" type="text" placeholder="例如 vps.example.com 或 1.2.3.4" autocomplete="off" spellcheck="false" required>
+          </label>
+          <label for="srv-port">
+            <span>SSH 端口</span>
+            <input id="srv-port" type="number" min="1" max="65535" value="22" required>
+          </label>
+          <label for="srv-user">
+            <span>SSH 用户名（推荐专用受限账号）</span>
+            <input id="srv-user" type="text" value="zte-tunnel" autocomplete="off" spellcheck="false" required>
+          </label>
+        </div>
+
+        <div class="st-grid-3">
+          <label for="srv-domain">
+            <span>你的主域名（可选，用于配置向导）</span>
+            <input id="srv-domain" type="text" placeholder="例如 home.example.com" autocomplete="off" spellcheck="false">
+          </label>
+          <label for="srv-keepalive">
+            <span>心跳间隔（秒）</span>
+            <input id="srv-keepalive" type="number" min="10" max="120" value="20" required>
+          </label>
+          <label for="srv-miss">
+            <span>最大心跳超时次数</span>
+            <input id="srv-miss" type="number" min="2" max="10" value="3" required>
+          </label>
+        </div>
+
+        <div class="inset stack st-fp-box">
+          <div class="row between wrap">
+            <div>
+              <h3>服务器 SSH HostKey 指纹锁定（防中间人攻击）</h3>
+              <p class="muted">启用前必须先探测并锁定服务器公钥指纹，之后每次重连严格校验。</p>
+            </div>
+            <button id="btn-probe-hostkey" class="btn" type="button">探测并锁定指纹</button>
+          </div>
+          <div class="st-grid-2">
+            <label for="srv-fingerprint">
+              <span>HostKey SHA256 指纹</span>
+              <input id="srv-fingerprint" class="mono" type="text" placeholder="SHA256:..." autocomplete="off" spellcheck="false">
+            </label>
+            <label for="srv-keytype">
+              <span>公钥算法</span>
+              <input id="srv-keytype" class="mono" type="text" placeholder="点击探测自动获取" readonly>
+            </label>
+          </div>
+        </div>
+
+        <div class="inset stack st-key-box">
+          <div class="row between wrap">
+            <div>
+              <h3>路由器专属 Ed25519 公钥（已生成最小权限限制）</h3>
+              <p class="muted">复制到 VPS 的 <code>/home/&lt;用户&gt;/.ssh/authorized_keys</code>，或使用下方「VPS 账号加固」一键脚本。</p>
+            </div>
+            <div class="row wrap">
+              <button id="btn-copy-authline" class="btn" type="button">复制受限授权行</button>
+              <button id="btn-copy-pubkey" class="btn ghost" type="button">仅复制公钥</button>
+              <button id="btn-rotate-key" class="btn ghost" type="button">轮换密钥</button>
+            </div>
+          </div>
+          <pre id="auth-line-pre" class="mono st-pre-compact"></pre>
+        </div>
+
+        <div class="row between wrap">
+          <span class="muted">私钥以 0600 权限保存在路由器插件数据目录，不随明文备份导出。</span>
+          <div class="row">
+            <button id="btn-save-server" class="btn primary" type="submit">保存 VPS 设置</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- 穿透规则列表与快速预设 -->
+    <section class="card">
+      <div class="card-head st-head">
+        <div>
+          <h2>穿透转发规则</h2>
+          <p class="muted">支持同时代理路由器页面、SSH 开发入口与局域网任意 HTTP/WebSocket/TCP 设备，改规则热生效不断隧道。</p>
+        </div>
+        <button id="btn-add-custom" class="btn primary" type="button">+ 添加规则</button>
+      </div>
+
+      <div id="preset-bar" class="row wrap st-presets" aria-label="快捷预设模板"></div>
+
+      <!-- 规则编辑抽屉 -->
+      <div id="route-editor" class="inset st-editor" hidden>
+        <div class="row between wrap st-editor-head">
+          <h3 id="route-editor-title">添加穿透规则</h3>
+          <button id="btn-cancel-route" class="btn ghost" type="button">取消</button>
+        </div>
+        <form id="route-form" class="stack st-form" novalidate>
+          <input id="r-id" type="hidden">
+          <input id="r-preset" type="hidden">
+
+          <div class="st-grid-3">
+            <label for="r-name">
+              <span>规则名称</span>
+              <input id="r-name" type="text" placeholder="例如 客厅 NAS" maxlength="64" required>
+            </label>
+            <label for="r-mode">
+              <span>转发模式</span>
+              <select id="r-mode">
+                <option value="http">HTTP / HTTPS（含 WebSocket、门禁、域名反代）</option>
+                <option value="tcp">纯 TCP（SSH / RDP / VNC / 任意协议）</option>
+              </select>
+            </label>
+            <label for="r-subdomain">
+              <span>子域名前缀（可选，供配置向导）</span>
+              <input id="r-subdomain" class="mono" type="text" placeholder="例如 panel、stock、nas" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+
+          <div class="st-grid-4">
+            <label for="r-device-pick">
+              <span>从局域网设备快选</span>
+              <select id="r-device-pick">
+                <option value="">手动填写内网地址…</option>
+              </select>
+            </label>
+            <label for="r-target-scheme" id="r-scheme-wrap">
+              <span>内网协议</span>
+              <select id="r-target-scheme">
+                <option value="http">http</option>
+                <option value="https">https</option>
+              </select>
+            </label>
+            <label for="r-target-host">
+              <span>内网目标 IP / 主机</span>
+              <input id="r-target-host" class="mono" type="text" placeholder="127.0.0.1 或局域网 IP" autocomplete="off" spellcheck="false" required>
+            </label>
+            <label for="r-target-port">
+              <span>内网目标端口</span>
+              <input id="r-target-port" class="mono" type="number" min="1" max="65535" required>
+            </label>
+          </div>
+
+          <div class="st-grid-3">
+            <label for="r-remote-bind">
+              <span>VPS 监听地址</span>
+              <select id="r-remote-bind">
+                <option value="127.0.0.1">127.0.0.1（推荐 · 仅 VPS 本机反代/跳板可见）</option>
+                <option value="::1">::1（IPv6 仅本机回环）</option>
+                <option value="0.0.0.0">0.0.0.0（公网直连 · 需手动确认风险）</option>
+              </select>
+            </label>
+            <label for="r-remote-port">
+              <span>VPS 映射端口（1024–65535）</span>
+              <input id="r-remote-port" class="mono" type="number" min="1024" max="65535" required>
+            </label>
+            <label for="r-ttl">
+              <span>限时自动关闭（TTL）</span>
+              <select id="r-ttl">
+                <option value="0">常驻开启（不自动关闭）</option>
+                <option value="15">15 分钟后自动关闭</option>
+                <option value="30">30 分钟后自动关闭</option>
+                <option value="60">1 小时后自动关闭</option>
+                <option value="120">2 小时后自动关闭</option>
+                <option value="480">8 小时后自动关闭</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="r-http-opts" class="st-checks">
+            <label class="row" for="r-rewrite-host">
+              <input id="r-rewrite-host" type="checkbox">
+              <span>改写 Host / Origin / Referer 为内网地址（中兴原厂 :80 必开；ZTEPlus :9099 必须关闭）</span>
+            </label>
+            <label class="row" for="r-block-mcp">
+              <input id="r-block-mcp" type="checkbox">
+              <span>屏蔽远程 /api/v1/mcp 与 /api/v1/ha 接口（ZTEPlus 面板推荐开启）</span>
+            </label>
+            <label class="row" for="r-require-gate">
+              <input id="r-require-gate" type="checkbox">
+              <span>启用内建安全门禁保护（当全局门禁打开时生效）</span>
+            </label>
+            <label class="row" for="r-insecure-tls">
+              <input id="r-insecure-tls" type="checkbox">
+              <span>跳过内网目标自签 HTTPS 证书校验（如群晖 :5001 / PVE :8006）</span>
+            </label>
+          </div>
+
+          <div id="r-public-warn" class="hint red" hidden>
+            <label class="row" for="r-allow-public">
+              <input id="r-allow-public" type="checkbox">
+              <span>我了解 0.0.0.0 会把端口直接暴露在 VPS 公网上，并已自行配置 VPS 防火墙与强认证。</span>
+            </label>
+          </div>
+
+          <div class="row between wrap">
+            <label class="row" for="r-enabled">
+              <input id="r-enabled" class="toggle" type="checkbox" checked>
+              <span>保存后立即启用该规则</span>
+            </label>
+            <div class="row">
+              <button class="btn primary" type="submit">保存规则</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <div id="routes-empty" class="empty" hidden>暂无穿透规则，请点击上方快捷预设或「+ 添加规则」。</div>
+      <div id="routes-list" class="stack st-routes"></div>
+    </section>
+
+    <!-- 多平台配置向导与安全门禁 -->
+    <section class="card">
+      <div class="card-head st-head">
+        <div>
+          <h2>服务端接入向导 &amp; 内建零信任门禁</h2>
+          <p class="muted">按你当前规则实时生成复制即用的配置，不绑定特定平台；未配 Cloudflare Access 时强烈建议开启内建门禁。</p>
+        </div>
+        <button id="btn-refresh-guides" class="btn ghost" type="button">刷新配置</button>
+      </div>
+
+      <div class="tabs st-tabs" role="tablist" aria-label="向导与安全门禁">
+        <button type="button" data-tab="vps" aria-pressed="true">1. VPS 账号加固</button>
+        <button type="button" data-tab="cloudflared" aria-pressed="false">2. Cloudflare Tunnel（推荐）</button>
+        <button type="button" data-tab="caddy" aria-pressed="false">3. Caddy</button>
+        <button type="button" data-tab="nginx" aria-pressed="false">4. Nginx / 1Panel</button>
+        <button type="button" data-tab="ssh" aria-pressed="false">5. SSH 开发 &amp; 工具箱</button>
+        <button type="button" data-tab="gate" aria-pressed="false">6. 内建 2FA 门禁</button>
+      </div>
+
+      <div id="guide-panel" class="stack st-mt">
+        <div class="row between wrap">
+          <span id="guide-desc" class="muted"></span>
+          <button id="btn-copy-guide" class="btn primary" type="button">复制配置</button>
+        </div>
+        <pre id="guide-code" class="mono st-pre"></pre>
+      </div>
+
+      <div id="gate-panel" class="stack st-mt" hidden>
+        <div class="hint blue">
+          如果你已在 Cloudflare Zero Trust Access 配好了邮箱/GitHub/Passkey 零信任登录，可以保持本门禁关闭，避免二次验证；如果你使用的是国内 VPS + Caddy/Nginx 直连，<strong>强烈建议开启 TOTP 门禁</strong>，防止公网扫描器触碰原厂后台和内网服务。
+        </div>
+
+        <form id="gate-form" class="stack st-form" novalidate>
+          <div class="st-grid-3">
+            <label class="row st-gate-toggle" for="g-enabled">
+              <input id="g-enabled" class="toggle" type="checkbox">
+              <span>启用内建 HTTP 零信任门禁</span>
+            </label>
+            <label for="g-mode">
+              <span>验证方式</span>
+              <select id="g-mode">
+                <option value="totp">6 位 TOTP 动态验证码（推荐）</option>
+                <option value="password">独立门禁密码</option>
+                <option value="both">密码 + TOTP 双重认证</option>
+              </select>
+            </label>
+            <label for="g-hours">
+              <span>单次登录有效期（小时）</span>
+              <input id="g-hours" type="number" min="1" max="168" value="24">
+            </label>
+          </div>
+
+          <div class="st-grid-2">
+            <label for="g-password">
+              <span>设置或修改门禁密码（8–128 位，留空保持不变）</span>
+              <input id="g-password" type="password" placeholder="仅在密码/双重模式下需要" autocomplete="new-password">
+            </label>
+            <label for="g-issuer">
+              <span>验证器显示名称（Issuer）</span>
+              <input id="g-issuer" type="text" value="ZTEPlus Tunnel" maxlength="48">
+            </label>
+          </div>
+
+          <label class="row" for="g-trust-cf">
+            <input id="g-trust-cf" type="checkbox">
+            <span>按 CF-Connecting-IP / X-Real-IP 独立统计登录防爆破限流（仅在可信反代后开启）</span>
+          </label>
+
+          <div class="row between wrap">
+            <div class="row wrap">
+              <button id="btn-reset-totp" class="btn" type="button">生成 / 重置 TOTP 二维码</button>
+              <button id="btn-revoke-gate" class="btn ghost" type="button">注销全部远程登录态</button>
+            </div>
+            <button class="btn primary" type="submit">保存门禁设置</button>
+          </div>
+        </form>
+
+        <div id="totp-box" class="inset st-qr-layout" hidden>
+          <div class="st-qr-frame">
+            <img id="totp-qr-img" width="200" height="200" alt="TOTP 验证器二维码">
+          </div>
+          <div class="stack">
+            <h3>使用验证器扫码绑定</h3>
+            <p class="muted">支持 Apple 密码、Google Authenticator、1Password、Bitwarden 等标准 TOTP 验证器。</p>
+            <div id="totp-secret-wrap" hidden>
+              <small class="muted">手动录入密钥（仅生成当次展示一次）：</small>
+              <pre id="totp-secret-text" class="mono st-pre-compact"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
