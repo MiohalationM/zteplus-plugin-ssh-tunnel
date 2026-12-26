@@ -859,3 +859,233 @@ func TestTOTPQRHiddenCSSAndCSPHygiene(t *testing.T) {
 		t.Fatalf("app.js must remove src attribute when totp is not configured")
 	}
 }
+
+func TestAutoRetryUnboundRemotePortsAfterReboot(t *testing.T) {
+	// Simulate router rebooting faster than VPS sshd releases the previous session's
+	// forwarded ports: initial tcpip-forward fails with port-in-use, while one healthy
+	// route succeeds immediately; once the stale ports are released, both the route and
+	// wildcard ingress must auto-bind on the same SSH session without manual restart.
+	healthyBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("healthy-ok"))
+	}))
+	defer healthyBackend.Close()
+	_, healthyPortStr, _ := net.SplitHostPort(healthyBackend.Listener.Addr().String())
+	healthyTargetPort, _ := strconv.Atoi(healthyPortStr)
+
+	delayedBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("delayed-ok"))
+	}))
+	defer delayedBackend.Close()
+	_, delayedPortStr, _ := net.SplitHostPort(delayedBackend.Listener.Addr().String())
+	delayedTargetPort, _ := strconv.Atoi(delayedPortStr)
+
+	// Pre-occupy two ports simulating zombie sshd sessions holding remote ports.
+	blockerRoute, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	delayedRemotePort := blockerRoute.Addr().(*net.TCPAddr).Port
+
+	blockerWC, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		blockerRoute.Close()
+		t.Fatal(err)
+	}
+	wcRemotePort := blockerWC.Addr().(*net.TCPAddr).Port
+
+	healthyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		blockerRoute.Close()
+		blockerWC.Close()
+		t.Fatal(err)
+	}
+	healthyRemotePort := healthyLn.Addr().(*net.TCPAddr).Port
+	_ = healthyLn.Close()
+
+	dir := t.TempDir()
+	store, err := newStore(dir, "127.0.0.1", nil)
+	if err != nil {
+		blockerRoute.Close()
+		blockerWC.Close()
+		t.Fatal(err)
+	}
+	sshSrv := startMultiKeySSHServer(t, store.KeyPair().Signer.PublicKey())
+	host, sshPort := sshSrv.addr()
+
+	en := true
+	if _, err := store.UpdateServer(&en, ServerConfig{
+		Host:             host,
+		Port:             sshPort,
+		User:             "tunnel",
+		HostKeySHA256:    sshSrv.ed25519FP,
+		HostKeyType:      ssh.KeyAlgoED25519,
+		KeepaliveSec:     20,
+		KeepaliveMaxMiss: 3,
+	}); err != nil {
+		blockerRoute.Close()
+		blockerWC.Close()
+		t.Fatal(err)
+	}
+	for _, r := range []Route{
+		{
+			ID:         "r-healthy",
+			Name:       "Healthy Route",
+			Enabled:    true,
+			Mode:       "http",
+			RemoteBind: "127.0.0.1",
+			RemotePort: healthyRemotePort,
+			TargetHost: "127.0.0.1",
+			TargetPort: healthyTargetPort,
+		},
+		{
+			ID:         "r-delayed",
+			Name:       "Delayed Route",
+			Enabled:    true,
+			Mode:       "http",
+			RemoteBind: "127.0.0.1",
+			RemotePort: delayedRemotePort,
+			TargetHost: "127.0.0.1",
+			TargetPort: delayedTargetPort,
+		},
+	} {
+		if _, _, err := store.UpsertRoute(r, true); err != nil {
+			blockerRoute.Close()
+			blockerWC.Close()
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.UpdateWildcard(WildcardConfig{
+		Enabled:    true,
+		BaseDomain: "home.example.com",
+		RemoteBind: "127.0.0.1",
+		RemotePort: wcRemotePort,
+		Services: []IngressService{
+			{
+				ID:         "svc-panel",
+				Subdomain:  "panel",
+				Name:       "Panel",
+				TargetHost: "127.0.0.1",
+				TargetPort: delayedTargetPort,
+				Enabled:    true,
+			},
+		},
+	}); err != nil {
+		blockerRoute.Close()
+		blockerWC.Close()
+		t.Fatal(err)
+	}
+
+	gate := newGateManager(store)
+	changes := make(chan struct{}, 32)
+	tm := newTunnelManager(store, gate, nil, func() {
+		select {
+		case changes <- struct{}{}:
+		default:
+		}
+	})
+	tm.listenRetryBase = 40 * time.Millisecond
+	tm.listenRetryMax = 100 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tm.Start(ctx)
+	defer tm.Stop()
+
+	// 1) Wait until SSH is connected, healthy route is listening, and blocked ones report error.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := tm.Snapshot(false)
+		var healthyUp, delayedErr bool
+		for _, r := range st.Routes {
+			if r.ID == "r-healthy" && r.Listening {
+				healthyUp = true
+			}
+			if r.ID == "r-delayed" && !r.Listening && r.LastError != "" {
+				delayedErr = true
+			}
+		}
+		if st.Connected && healthyUp && delayedErr && !st.Wildcard.Listening && st.Wildcard.LastError != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	st0 := tm.Snapshot(false)
+	if !st0.Connected || st0.Wildcard.Listening || st0.Wildcard.LastError == "" {
+		blockerRoute.Close()
+		blockerWC.Close()
+		t.Fatalf("unexpected initial status before port release: %+v", st0)
+	}
+	sshSrv.mu.Lock()
+	connsBefore := sshSrv.connCount
+	sshSrv.mu.Unlock()
+
+	// 2) Release both zombie ports (simulating VPS sshd ClientAlive cleanup).
+	_ = blockerRoute.Close()
+	_ = blockerWC.Close()
+
+	// 3) Both delayed route and wildcard ingress must self-heal without reconnecting SSH.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := tm.Snapshot(false)
+		var healthyUp, delayedUp bool
+		for _, r := range st.Routes {
+			if r.ID == "r-healthy" && r.Listening {
+				healthyUp = true
+			}
+			if r.ID == "r-delayed" && r.Listening && r.LastError == "" {
+				delayedUp = true
+			}
+		}
+		if st.Connected && healthyUp && delayedUp && st.Wildcard.Listening && st.Wildcard.LastError == "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	st1 := tm.Snapshot(false)
+	var healthyUp, delayedUp bool
+	for _, r := range st1.Routes {
+		if r.ID == "r-healthy" && r.Listening {
+			healthyUp = true
+		}
+		if r.ID == "r-delayed" && r.Listening && r.LastError == "" {
+			delayedUp = true
+		}
+	}
+	if !healthyUp || !delayedUp || !st1.Wildcard.Listening || st1.Wildcard.LastError != "" {
+		t.Fatalf("ports failed to auto-rebind after release: %+v", st1)
+	}
+	sshSrv.mu.Lock()
+	connsAfter := sshSrv.connCount
+	sshSrv.mu.Unlock()
+	if connsAfter != connsBefore {
+		t.Fatalf("expected rebind on existing SSH session (conns %d -> %d)", connsBefore, connsAfter)
+	}
+
+	// 4) Verify all three forwarded endpoints actually serve traffic!
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	for _, tc := range []struct {
+		url  string
+		host string
+		want string
+	}{
+		{fmt.Sprintf("http://127.0.0.1:%d/", healthyRemotePort), "", "healthy-ok"},
+		{fmt.Sprintf("http://127.0.0.1:%d/", delayedRemotePort), "", "delayed-ok"},
+		{fmt.Sprintf("http://127.0.0.1:%d/", wcRemotePort), "panel.home.example.com", "delayed-ok"},
+	} {
+		req, err := http.NewRequest("GET", tc.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.host != "" {
+			req.Host = tc.host
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", tc.url, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || string(body) != tc.want {
+			t.Fatalf("GET %s -> %d %q, want 200 %q", tc.url, resp.StatusCode, string(body), tc.want)
+		}
+	}
+}

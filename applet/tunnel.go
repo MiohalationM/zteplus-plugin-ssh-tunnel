@@ -51,6 +51,9 @@ type TunnelManager struct {
 	onChange       func()
 	now            func() time.Time
 
+	listenRetryBase time.Duration
+	listenRetryMax  time.Duration
+
 	wakeCh      chan struct{}
 	reconnectCh chan struct{}
 	reconcileCh chan struct{}
@@ -86,18 +89,20 @@ func (m *TunnelManager) SetHostAPI(hostAPI *hostAPIClient) {
 
 func newTunnelManager(store *Store, gate *GateManager, notifier *hostNotifier, onChange func()) *TunnelManager {
 	return &TunnelManager{
-		store:         store,
-		gate:          gate,
-		notifier:      notifier,
-		onChange:      onChange,
-		now:           time.Now,
-		wakeCh:        make(chan struct{}, 1),
-		reconnectCh:   make(chan struct{}, 1),
-		reconcileCh:   make(chan struct{}, 1),
-		state:         "disabled",
-		active:        make(map[string]*activeRouteHandle),
-		stats:         make(map[string]*routeRuntimeState),
-		wildcardStats: make(map[string]*routeCounters),
+		store:           store,
+		gate:            gate,
+		notifier:        notifier,
+		onChange:        onChange,
+		now:             time.Now,
+		listenRetryBase: 5 * time.Second,
+		listenRetryMax:  30 * time.Second,
+		wakeCh:          make(chan struct{}, 1),
+		reconnectCh:     make(chan struct{}, 1),
+		reconcileCh:     make(chan struct{}, 1),
+		state:           "disabled",
+		active:          make(map[string]*activeRouteHandle),
+		stats:           make(map[string]*routeRuntimeState),
+		wildcardStats:   make(map[string]*routeCounters),
 	}
 }
 
@@ -346,6 +351,31 @@ func (m *TunnelManager) dialSSH(ctx context.Context, srv ServerConfig, signer ss
 	return ssh.NewClient(conn, chans, reqs), time.Since(start).Milliseconds(), nil
 }
 
+func (m *TunnelManager) hasPendingRemoteListeners() bool {
+	cfg := m.store.Config()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range cfg.Routes {
+		if r.Enabled && m.active[r.ID] == nil {
+			return true
+		}
+	}
+	if wildcardActive(cfg.Wildcard) && m.wildcardHandle == nil {
+		return true
+	}
+	return false
+}
+
+func (m *TunnelManager) boundRemoteCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := len(m.active)
+	if m.wildcardHandle != nil {
+		n++
+	}
+	return n
+}
+
 func (m *TunnelManager) runSession(ctx context.Context, client *ssh.Client, srv ServerConfig) error {
 	waitCh := make(chan error, 1)
 	go func() {
@@ -362,6 +392,49 @@ func (m *TunnelManager) runSession(ctx context.Context, client *ssh.Client, srv 
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+
+	retryBase := m.listenRetryBase
+	if retryBase <= 0 {
+		retryBase = 5 * time.Second
+	}
+	retryMax := m.listenRetryMax
+	if retryMax < retryBase {
+		retryMax = 30 * time.Second
+		if retryMax < retryBase {
+			retryMax = retryBase
+		}
+	}
+
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	retryBackoff := retryBase
+	stopRetryTimer := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+		}
+		retryCh = nil
+	}
+	defer stopRetryTimer()
+
+	scheduleRetry := func(reset bool) {
+		stopRetryTimer()
+		if !m.hasPendingRemoteListeners() {
+			retryBackoff = retryBase
+			return
+		}
+		if reset {
+			retryBackoff = retryBase
+		}
+		retryTimer = time.NewTimer(retryBackoff)
+		retryCh = retryTimer.C
+	}
+	scheduleRetry(true)
 
 	misses := 0
 	for {
@@ -382,6 +455,7 @@ func (m *TunnelManager) runSession(ctx context.Context, client *ssh.Client, srv 
 			}
 			m.reconcileRoutes(ctx, client)
 			m.notifyChange()
+			scheduleRetry(true)
 		case <-m.wakeCh:
 			cur := m.store.Config()
 			if !cur.Enabled || serverConfigChanged(srv, cur.Server) {
@@ -389,6 +463,33 @@ func (m *TunnelManager) runSession(ctx context.Context, client *ssh.Client, srv 
 			}
 			m.reconcileRoutes(ctx, client)
 			m.notifyChange()
+			scheduleRetry(true)
+		case <-retryCh:
+			retryCh = nil
+			retryTimer = nil
+			cur := m.store.Config()
+			if !cur.Enabled || serverConfigChanged(srv, cur.Server) {
+				return errors.New("配置已变更，正在应用新连接")
+			}
+			before := m.boundRemoteCount()
+			m.reconcileRoutes(ctx, client)
+			after := m.boundRemoteCount()
+			if after != before {
+				m.notifyChange()
+			}
+			if m.hasPendingRemoteListeners() {
+				if after > before {
+					retryBackoff = retryBase
+				} else {
+					retryBackoff *= 2
+					if retryBackoff > retryMax {
+						retryBackoff = retryMax
+					}
+				}
+				scheduleRetry(false)
+			} else {
+				retryBackoff = retryBase
+			}
 		case <-ticker.C:
 			probeStart := time.Now()
 			errCh := make(chan error, 1)
@@ -516,14 +617,18 @@ func (m *TunnelManager) reconcileRoutes(ctx context.Context, client *ssh.Client)
 		}
 
 		remoteAddr := net.JoinHostPort(r.RemoteBind, strconv.Itoa(r.RemotePort))
-		ln, err := client.Listen("tcp", remoteAddr)
+		ln, err := clientListenWithWatchdog(ctx, client, remoteAddr)
 		if err != nil {
-			log.Printf("ssh-tunnel: remote listen %s (%s) failed: %v", remoteAddr, r.ID, err)
+			newErr := fmt.Sprintf("远端监听 %s 失败: %v（请检查 VPS authorized_keys permitlisten 与端口占用）", remoteAddr, err)
 			m.mu.Lock()
 			st := m.routeStateLocked(r.ID)
+			prevErr := st.lastError
 			st.listening = false
-			st.lastError = fmt.Sprintf("远端监听 %s 失败: %v（请检查 VPS authorized_keys permitlisten 与端口占用）", remoteAddr, err)
+			st.lastError = newErr
 			m.mu.Unlock()
+			if prevErr != newErr {
+				log.Printf("ssh-tunnel: remote listen %s (%s) failed: %v", remoteAddr, r.ID, err)
+			}
 			continue
 		}
 
@@ -612,13 +717,17 @@ func (m *TunnelManager) reconcileWildcard(ctx context.Context, client *ssh.Clien
 	}
 
 	remoteAddr := net.JoinHostPort(wc.RemoteBind, strconv.Itoa(wc.RemotePort))
-	ln, err := client.Listen("tcp", remoteAddr)
+	ln, err := clientListenWithWatchdog(ctx, client, remoteAddr)
 	if err != nil {
-		log.Printf("ssh-tunnel: wildcard ingress listen %s failed: %v", remoteAddr, err)
+		newErr := fmt.Sprintf("泛域名单端口 %s 监听失败: %v（请检查 VPS authorized_keys permitlisten 与端口占用）", remoteAddr, err)
 		m.mu.Lock()
+		prevErr := m.wildcardLastErr
 		m.wildcardListening = false
-		m.wildcardLastErr = fmt.Sprintf("泛域名单端口 %s 监听失败: %v（请检查 VPS authorized_keys permitlisten 与端口占用）", remoteAddr, err)
+		m.wildcardLastErr = newErr
 		m.mu.Unlock()
+		if prevErr != newErr {
+			log.Printf("ssh-tunnel: wildcard ingress listen %s failed: %v", remoteAddr, err)
+		}
 		return
 	}
 
@@ -655,7 +764,42 @@ func (m *TunnelManager) reconcileWildcard(ctx context.Context, client *ssh.Clien
 		wcCopy.BaseDomain, remoteAddr, countEnabledIngress(wcCopy.Services))
 }
 
-const reconcileCloseWatchdog = 5 * time.Second
+const (
+	reconcileCloseWatchdog = 5 * time.Second
+	remoteListenWatchdog   = 10 * time.Second
+)
+
+func clientListenWithWatchdog(ctx context.Context, client *ssh.Client, remoteAddr string) (net.Listener, error) {
+	type res struct {
+		ln  net.Listener
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		ln, err := client.Listen("tcp", remoteAddr)
+		ch <- res{ln: ln, err: err}
+	}()
+	timer := time.NewTimer(remoteListenWatchdog)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.ln, r.err
+	case <-ctx.Done():
+		_ = client.Close()
+		r := <-ch
+		if r.ln != nil {
+			_ = r.ln.Close()
+		}
+		return nil, ctx.Err()
+	case <-timer.C:
+		_ = client.Close()
+		r := <-ch
+		if r.ln != nil {
+			_ = r.ln.Close()
+		}
+		return nil, fmt.Errorf("远端端口监听超时（>%s），已断开重连", remoteListenWatchdog)
+	}
+}
 
 func stopHTTPHandleLocal(cancel context.CancelFunc, trackedLn *countingListener, srv *http.Server, ln net.Listener, afterClientClosed bool) {
 	if cancel != nil {
